@@ -1,0 +1,39 @@
+# Default mission-control configuration.
+mission:
+  default_mode: hover
+  fences:
+    geofence:
+      enabled: true
+      polygon:
+        - [37.000000, -122.000000]
+        - [37.000000, -121.999000]
+        - [36.999000, -121.999000]
+        - [36.999000, -122.000000]
+    altitude:
+      min_m: 0.5
+      max_m: 120.0
+  hover_altitude_m: 1.5
+links:
+  msp:
+    port: /dev/serial0
+    baud: 115200
+  ground_station:
+    transport: zeromq
+    endpoint: tcp://127.0.0.1:5555
+controllers:
+  attitude:
+    kp: 0.08
+    ki: 0.01
+    kd: 0.001
+  altitude:
+    kp: 0.2
+    ki: 0.05
+    kd: 0.0
+perception:
+  optical_flow:
+    fov_deg: 160.0
+    mount_tilt_deg: 45.0
+    quality_threshold: 0.35
+logging:
+  level: info
+  flush_interval_s: 0.25
