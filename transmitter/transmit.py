@@ -14,6 +14,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+if __package__ is None or __package__ == "":
+    # Allow running as a script without installing the package.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from drone.mission_control.drivers.camera import CameraConfig, CameraStream
 from drone.mission_control.drivers.fc_inav_msp import (
     Altitude,

@@ -72,7 +72,7 @@ The repository now exposes an explicit split between the **transmitter** (drone 
    ```bash
    python receiver/receive.py --listen-host 0.0.0.0 --listen-port 8765 --output-dir ground_runs
    ```
-   - Creates a new session directory per connection with `metadata.json`, `telemetry.jsonl`, and `frames/*.jpg`.
+   - Creates a timestamped session directory per connection with `metadata.json`, `telemetry.jsonl`, and `frames/*.jpg`.
    - Use `--max-sessions N` to stop automatically after serving `N` connections.
 
 2. **Launch the drone-side transmitter**

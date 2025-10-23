@@ -12,11 +12,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+if __package__ is None or __package__ == "":
+    # Allow running as a script without installing the package.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Receive telemetry and video frames from the drone.")
     parser.add_argument("--listen-host", type=str, default="0.0.0.0", help="Host/IP to bind the receiver service.")
-    parser.add_argument("--listen-port", type=int, default=8765, help="TCP port to bind.")
+    parser.add_argument(
+        "--listen-port",
+        type=int,
+        default=8765,
+        help="TCP port to bind.",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -33,20 +42,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 class SessionRecorder:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, slug: Optional[str] = None) -> None:
         self._root = root
+        self._slug = slug or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self._session_dir: Optional[Path] = None
         self._frames_dir: Optional[Path] = None
         self._telemetry_path: Optional[Path] = None
         self._telemetry_file = None
         self._metadata: dict = {"frames": 0, "created": datetime.now(timezone.utc).isoformat()}
 
-    def ensure(self, session_id: Optional[str]) -> None:
+    def ensure(self) -> None:
         if self._session_dir is not None:
             return
 
-        slug = session_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        base_dir = self._root / slug
+        base_dir = self._root / self._slug
         counter = 0
         session_dir = base_dir
         while session_dir.exists():
@@ -62,20 +71,22 @@ class SessionRecorder:
         self._frames_dir = frames_dir
         self._telemetry_path = telemetry_path
         self._telemetry_file = telemetry_path.open("w", encoding="utf-8")
-        self._metadata["session_id"] = slug
+        self._metadata["storage_slug"] = session_dir.name
         self._metadata["session_dir"] = str(session_dir)
 
     def update_metadata(self, metadata: dict) -> None:
         self._metadata.update(metadata)
 
     def record_hello(self, session_id: Optional[str], timestamp: Optional[float], metadata: dict) -> None:
-        self.ensure(session_id)
+        self.ensure()
         self.update_metadata(metadata)
         if timestamp is not None:
             self._metadata["hello_timestamp"] = timestamp
+        if session_id is not None:
+            self._metadata["session_id"] = session_id
 
     def record_frame(self, message: dict) -> None:
-        self.ensure(message.get("session_id"))
+        self.ensure()
         if self._telemetry_file is None or self._frames_dir is None:
             raise RuntimeError("SessionRecorder not initialised")
 
@@ -108,7 +119,8 @@ class SessionRecorder:
 
 
 async def handle_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, args) -> None:
-    recorder = SessionRecorder(args.output_dir)
+    slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    recorder = SessionRecorder(args.output_dir, slug=slug)
     peer = writer.get_extra_info("peername")
     print(f"[receiver] connection from {peer}")
     try:
