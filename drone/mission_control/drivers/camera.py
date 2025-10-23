@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -20,6 +21,12 @@ class CameraConfig:
     resolution: tuple[int, int] = (640, 480)
     fov_deg: float = 160.0
     mount_tilt_deg: float = 45.0
+    auto_exposure: Optional[bool] = None
+    exposure: Optional[float] = None
+    gain: Optional[float] = None
+    auto_white_balance: Optional[bool] = None
+    white_balance_temp: Optional[float] = None
+    saturation: Optional[float] = None
 
 
 @dataclass
@@ -41,7 +48,26 @@ class CameraStream:
         width, height = self.config.resolution
         self._capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self._capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self._apply_property_bool(cv2.CAP_PROP_AUTO_EXPOSURE, self.config.auto_exposure, "auto_exposure")
+        self._apply_property_float(cv2.CAP_PROP_EXPOSURE, self.config.exposure, "exposure")
+        self._apply_property_float(cv2.CAP_PROP_GAIN, self.config.gain, "gain")
+        self._apply_property_bool(cv2.CAP_PROP_AUTO_WB, self.config.auto_white_balance, "auto_white_balance")
+        self._apply_property_float(cv2.CAP_PROP_WB_TEMPERATURE, self.config.white_balance_temp, "white_balance_temp")
+        self._apply_property_float(cv2.CAP_PROP_SATURATION, self.config.saturation, "saturation")
         self._is_running = True
+
+    def _apply_property_bool(self, prop_id: int, value: Optional[bool], name: str) -> None:
+        if self._capture is None or value is None:
+            return
+        numeric = 1.0 if value else 0.0
+        if not self._capture.set(prop_id, numeric):
+            print(f"[camera] failed to set {name} to {value}", file=sys.stderr)
+
+    def _apply_property_float(self, prop_id: int, value: Optional[float], name: str) -> None:
+        if self._capture is None or value is None:
+            return
+        if not self._capture.set(prop_id, float(value)):
+            print(f"[camera] failed to set {name} to {value}", file=sys.stderr)
 
     def stop(self) -> None:
         self._is_running = False
@@ -57,3 +83,10 @@ class CameraStream:
             return None
         return Frame(image=frame, timestamp=time.monotonic())
 
+    def get_property(self, prop_id: int) -> Optional[float]:
+        if not self._is_running or self._capture is None:
+            return None
+        value = self._capture.get(prop_id)
+        if value == -1:
+            return None
+        return value

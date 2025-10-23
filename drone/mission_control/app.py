@@ -15,7 +15,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Mission control orchestrator that bridges Raspberry Pi companions "
-            "with an iNav flight controller via MSP.""
+            "with an iNav flight controller via MSP."
         )
     )
     parser.add_argument(
@@ -65,4 +65,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

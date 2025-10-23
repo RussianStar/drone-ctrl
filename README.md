@@ -68,20 +68,39 @@ Each dataset contains `metadata.json`, `telemetry.jsonl`, and `video.mp4`. The b
 
 The repository now exposes an explicit split between the **transmitter** (drone companion) and **receiver** (ground station) to keep the streaming path easy to navigate.
 
-1. **Start the ground-station receiver**
+1. **Capture locally on the drone companion**
    ```bash
-   python receiver/receive.py --listen-host 0.0.0.0 --listen-port 8765 --output-dir ground_runs
+   python transmitter/transmit.py --camera 0 --resolution 640x480 --hz 30 \
+       --encoding jpeg --jpeg-quality 95 \
+       --msp-port /dev/serial0 --baud 115200 \
+       --camera-calibration configs/rpi_cam_calibration.json \
+       --auto-exposure false --exposure 0.01 --auto-white-balance false --white-balance-temp 5000
    ```
-   - Creates a timestamped session directory per connection with `metadata.json`, `telemetry.jsonl`, and `frames/*.jpg`.
-   - Use `--max-sessions N` to stop automatically after serving `N` connections.
+   - Defaults to **local recording only**; each run writes `video.mp4`, `telemetry.jsonl`, and `metadata.json` under `/home/serveradmin/captures/<timestamp>_<session>/`.
+   - Metadata captures the applied camera controls, calibration, and target cadence so the folder can be copied straight into the optical-flow tooling.
 
-2. **Launch the drone-side transmitter**
-   ```bash
-   python transmitter/transmit.py --target-host <ground-ip> --target-port 8765 \
-       --camera 0 --resolution 640x480 --hz 30 \
-       --msp-port /dev/serial0 --baud 115200
-   ```
-   - Streams JPEG frames and MSP-derived telemetry as newline-delimited JSON messages.
-   - Sends an initial `hello` banner followed by `frame` messages containing telemetry, timestamps, and the base64-encoded image payload.
+2. **(Optional) Stream live to the ground station**
+   - Start the receiver on the ground (pick protocol to match the uplink):
+     ```bash
+     python receiver/receive.py --listen-host 0.0.0.0 --listen-port 8765 \
+         --output-dir ground_runs --protocol udp
+     ```
+     - Creates a timestamped directory per connection with `metadata.json`, `telemetry.jsonl`, `video.mp4`, and matching frame assets.
+     - Use `--max-sessions N` to stop automatically after serving `N` connections; `--video-codec` selects the muxer. Drop `--protocol udp` to remain on TCP.
+   - Enable uplink on the drone (UDP by default):
+     ```bash
+     python transmitter/transmit.py --uplink \
+         --target-host <ground-ip> --target-port 8765 --uplink-protocol udp \
+         --camera 0 --resolution 640x480 --hz 30 --encoding jpeg --jpeg-quality 85
+     ```
+     - UDP keeps latency low; large frames that exceed a single datagram are skipped (switch to TCP with `--uplink-protocol tcp` if you need lossless PNG uplink).
+     - Local recording remains active even while streaming so you can retrieve the original dataset later.
 
-Both scripts rely only on Python's standard library plus `opencv-python`, which is already required for the existing mission-control tooling. The TCP protocol is intentionally lightweight (JSON lines) so the ground service can be replaced or extended easily.
+Both scripts rely only on Python's standard library plus `opencv-python`, which is already required for the existing mission-control tooling. The uplink path uses newline-delimited JSON; swapping in a different ground-station service or protocol is straightforward.
+
+### Preparing Optical-Flow Datasets
+
+- Supply a JSON file via `--camera-calibration` containing intrinsic/extrinsic parameters so the receiver embeds them directly in `metadata.json`.
+- Use the camera control flags (`--auto-exposure/--exposure/--gain/--auto-white-balance/--white-balance-temp/--saturation`) to lock the sensor before capture and guarantee consistent illumination for flow.
+- Switch to `--encoding png` when you need lossless frames; otherwise keep `--encoding jpeg --jpeg-quality 95-100` for a balance between bandwidth and detail.
+- Each receiver session now records `telemetry.jsonl`, `video.mp4`, `frames/`, and a rich `metadata.json` mirroring the dataset layout expected by the optical-flow tooling, including `target_hz`, capture offsets, calibration, and camera property readbacks.
