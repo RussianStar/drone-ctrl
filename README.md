@@ -70,13 +70,14 @@ The repository now exposes an explicit split between the **transmitter** (drone 
 
 1. **Capture locally on the drone companion**
    ```bash
-   python transmitter/transmit.py --camera 0 --resolution 640x480 --hz 30 \
+   scripts/run_transmitter.sh --camera 0 --resolution 640x480 --hz 30 \
        --encoding jpeg --jpeg-quality 95 \
        --msp-port /dev/serial0 --baud 115200 \
        --camera-calibration configs/rpi_cam_calibration.json \
        --auto-exposure false --exposure 0.01 --auto-white-balance false --white-balance-temp 5000
    ```
    - Defaults to **local recording only**; each run writes `video.mp4`, `telemetry.jsonl`, and `metadata.json` under `/home/serveradmin/captures/<timestamp>_<session>/`.
+   - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
    - Metadata captures the applied camera controls, calibration, and target cadence so the folder can be copied straight into the optical-flow tooling.
 
 2. **(Optional) Stream live to the ground station**
@@ -89,7 +90,7 @@ The repository now exposes an explicit split between the **transmitter** (drone 
      - Use `--max-sessions N` to stop automatically after serving `N` connections; `--video-codec` selects the muxer. Drop `--protocol udp` to remain on TCP.
    - Enable uplink on the drone (UDP by default):
      ```bash
-     python transmitter/transmit.py --uplink \
+     scripts/run_transmitter.sh --uplink \
          --target-host <ground-ip> --target-port 8765 --uplink-protocol udp \
          --camera 0 --resolution 640x480 --hz 30 --encoding jpeg --jpeg-quality 85
      ```
@@ -104,3 +105,12 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 - Use the camera control flags (`--auto-exposure/--exposure/--gain/--auto-white-balance/--white-balance-temp/--saturation`) to lock the sensor before capture and guarantee consistent illumination for flow.
 - Switch to `--encoding png` when you need lossless frames; otherwise keep `--encoding jpeg --jpeg-quality 95-100` for a balance between bandwidth and detail.
 - Each receiver session now records `telemetry.jsonl`, `video.mp4`, `frames/`, and a rich `metadata.json` mirroring the dataset layout expected by the optical-flow tooling, including `target_hz`, capture offsets, calibration, and camera property readbacks.
+
+### Deployment Notes
+
+- Use `scripts/run_transmitter.sh` as the `ExecStart` target in your systemd unit (e.g. `/etc/systemd/system/onboard-cpu.service`). The helper script:
+  1. Creates `.venv` with `uv venv` if missing.
+  2. Runs `uv pip install --python .venv/bin/python -r transmitter/requirements.txt` so dependencies stay current.
+  3. Launches `transmitter/transmit.py` with any CLI arguments you append to the unit.
+- Ensure the host has the `uv` binary preinstalled (e.g. `pipx install uv`) since the launcher relies on it.
+- The script also pre-creates `/home/serveradmin/captures` to keep datasets in a predictable location for retrieval.
