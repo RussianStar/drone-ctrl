@@ -114,3 +114,4 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
   3. Launches `transmitter/transmit.py` with any CLI arguments you append to the unit.
 - Ensure the host has the `uv` binary preinstalled (e.g. `pipx install uv`) since the launcher relies on it.
 - The script also pre-creates `/home/serveradmin/captures` to keep datasets in a predictable location for retrieval.
+ lets goo
