@@ -28,6 +28,7 @@ from ..drivers.fc_inav_msp import (
     RawImu,
     create_serial_client,
 )
+from ..perception.flow_variants import FLOW_VARIANTS
 from ..perception.optical_flow import OpticalFlowEstimator, OpticalFlowParameters
 
 
@@ -42,7 +43,12 @@ class StateEstimate:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="MSP + optical flow debug console")
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "config.yaml")
-    parser.add_argument("--port", type=str, required=True, help="Serial port connected to the flight controller")
+    parser.add_argument(
+        "--port",
+        type=str,
+        default="/dev/serial0",
+        help="Serial port connected to the flight controller (default: /dev/serial0)",
+    )
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--camera", type=str, default="0", help="Camera source index or path")
     parser.add_argument("--resolution", type=str, default="640x480", help="Camera resolution, e.g. 640x480")
@@ -51,6 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gyro-scale", type=float, default=16.4, help="Gyro LSB per deg/s for MSP_RAW_IMU")
     parser.add_argument("--timeout", type=float, default=0.05, help="Serial read timeout in seconds")
     parser.add_argument("--max-seconds", type=float, default=0.0, help="Optional limit for the run duration")
+    parser.add_argument("--no-msp", action="store_true", help="Skip MSP telemetry (optical flow only).")
+    parser.add_argument(
+        "--flow-variant",
+        type=str,
+        default="roi",
+        help=f"Flow variant to run ({', '.join(FLOW_VARIANTS.keys())})",
+    )
     return parser
 
 
@@ -82,6 +95,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     config = MissionConfig.from_file(args.config)
     flow_params = OpticalFlowParameters(**config.optical_flow)
+    variant_name = args.flow_variant
+    if variant_name:
+        if variant_name not in FLOW_VARIANTS:
+            valid = ", ".join(FLOW_VARIANTS.keys())
+            raise SystemExit(f"Unknown flow variant '{variant_name}'. Valid options: {valid}")
+        variant = FLOW_VARIANTS[variant_name]
+        flow_params = variant.parameters.with_updates(
+            fov_deg=flow_params.fov_deg,
+            mount_tilt_deg=flow_params.mount_tilt_deg,
+        )
 
     resolution = parse_resolution(args.resolution)
     camera = CameraStream(
@@ -219,4 +242,3 @@ def _safe_get_raw_imu(client: MspClient) -> Optional[RawImu]:
 
 if __name__ == "__main__":
     sys.exit(main())
-
