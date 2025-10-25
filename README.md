@@ -119,3 +119,16 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
   1. Run `libcamera-hello --list-cameras` to enumerate sensors recognised by the Pi stack.
   2. Dry-run your pipeline with `rpicam-vid -n -t 5000 --width 640 --height 480 --framerate 30 --codec libav --libav-format mpegts -o /dev/null`.
   3. Translate the working command into a GStreamer pipeline for OpenCV, e.g. `libcamerasrc ! video/x-raw,width=640,height=480,framerate=30/1 ! videoconvert ! appsink`, then feed it to `--camera-pipeline` (plus `--camera-backend gstreamer`).
+
+### Ansible Automation
+
+- Use `ansible/deploy.yml` to provision the Pi, clone/update the repo, install `uv`, ensure the capture directory exists, and run the entrypoint script. Override variables as needed, for example:
+  ```bash
+  ansible-playbook ansible/deploy.yml \
+      -e repo_path=/srv/onboard-cpu.git \
+      -e work_tree=/opt/onboard-cpu \
+      -e uv_version=0.9.5 \
+      -e entrypoint_args_list="[\"--uplink\",\"--target-host\",\"192.168.178.188\"]"
+  ```
+- Change the runtime behaviour by editing `scripts/entrypoint.sh` (default: launches `scripts/run_transmitter.sh`) or by passing arguments via `entrypoint_args_list`.
+- The playbook marks both scripts executable and relies on PiWheels with `uv pip install --no-build`, so no native compilation happens on the Pi Zero 2.
