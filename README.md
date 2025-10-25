@@ -111,7 +111,7 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 
 - Use `scripts/run_transmitter.sh` as the `ExecStart` target in your systemd unit (e.g. `/etc/systemd/system/onboard-cpu.service`). The helper script:
   1. Creates `.venv` with `uv venv` if missing.
-  2. Runs `uv pip install --python .venv/bin/python -r transmitter/requirements.txt` so dependencies stay current.
+  2. Runs `uv pip install --no-build --index-url https://www.piwheels.org/simple --extra-index-url https://pypi.org/simple ... -r transmitter/requirements.txt` so dependencies stay current while pulling pre-built wheels (avoids compiling on the Pi Zero 2).
   3. Launches `transmitter/transmit.py` with any CLI arguments you append to the unit.
 - Ensure the host has the `uv` binary preinstalled (e.g. `pipx install uv`) since the launcher relies on it.
 - The script also pre-creates `/home/serveradmin/captures` to keep datasets in a predictable location for retrieval.

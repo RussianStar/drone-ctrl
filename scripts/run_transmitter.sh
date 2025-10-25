@@ -17,7 +17,16 @@ if [ ! -d "${VENV_DIR}" ]; then
 fi
 
 echo "[run_transmitter] Installing/updating transmitter dependencies"
-uv pip install --python "${PYTHON_BIN}" -r "${REQUIREMENTS_FILE}"
+
+INDEX_URL="${PIP_INDEX_URL:-https://www.piwheels.org/simple}"
+EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL:-https://pypi.org/simple}"
+
+UV_ARGS=(--python "${PYTHON_BIN}" "-r" "${REQUIREMENTS_FILE}" "--no-build" "--index-url" "${INDEX_URL}")
+if [ -n "${EXTRA_INDEX_URL}" ]; then
+  UV_ARGS+=("--extra-index-url" "${EXTRA_INDEX_URL}")
+fi
+
+uv pip install "${UV_ARGS[@]}"
 
 mkdir -p /home/serveradmin/captures
 
