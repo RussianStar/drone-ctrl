@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -335,6 +336,7 @@ class RpiCameraStream:
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._stdout = None
         self._stderr_thread: Optional[threading.Thread] = None
+        self._stderr_tail: deque[str] = deque(maxlen=50)
 
     def start(self) -> None:
         rpicam_path = shutil.which("rpicam-vid") or "/usr/bin/rpicam-vid"
@@ -354,6 +356,7 @@ class RpiCameraStream:
             "-f rawvideo -pix_fmt bgr24 pipe:1"
         )
         LOGGER.info("Starting rpicam-vid pipeline")
+        LOGGER.debug("rpicam pipeline command: %s", pipeline)
         self._proc = subprocess.Popen(
             ["/bin/bash", "-lc", pipeline],
             stdout=subprocess.PIPE,
@@ -366,7 +369,6 @@ class RpiCameraStream:
         if self._proc.stderr is not None:
             self._stderr_thread = threading.Thread(
                 target=self._drain_stderr,
-                args=(self._proc.stderr,),
                 daemon=True,
             )
             self._stderr_thread.start()
@@ -375,13 +377,18 @@ class RpiCameraStream:
         if self._proc.poll() is not None:
             raise RuntimeError("rpicam-vid pipeline exited immediately; check camera availability")
 
-    @staticmethod
-    def _drain_stderr(stream) -> None:
+    def _drain_stderr(self) -> None:
+        if self._proc is None or self._proc.stderr is None:
+            return
+        stream = self._proc.stderr
         try:
             for raw_line in iter(stream.readline, b""):
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    LOGGER.debug("[rpicam] %s", line)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                self._stderr_tail.append(line)
+                log_func = LOGGER.error if "error" in line.lower() else LOGGER.info
+                log_func("[rpicam] %s", line)
         finally:
             stream.close()
 
@@ -417,6 +424,11 @@ class RpiCameraStream:
         while offset < size:
             chunk = self._stdout.read(size - offset)
             if not chunk:
+                if self._proc is not None and self._proc.poll() is not None:
+                    stderr_excerpt = " | ".join(self._stderr_tail) if self._stderr_tail else "no stderr output"
+                    raise RuntimeError(
+                        f"rpicam pipeline exited with code {self._proc.returncode}; {stderr_excerpt}"
+                    )
                 return None
             view[offset : offset + len(chunk)] = chunk
             offset += len(chunk)
