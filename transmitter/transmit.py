@@ -69,6 +69,38 @@ def ensure_numpy() -> None:
         raise RuntimeError("numpy is required for rpicam capture support") from NUMPY_IMPORT_ERROR
 
 
+def cleanup_rpicam_processes() -> None:
+    """Terminate lingering rpicam/ffmpeg helpers from previous runs."""
+
+    pkill_path = shutil.which("pkill")
+    if pkill_path is None:
+        return
+
+    patterns = [
+        "rpicam-vid -n -t 0",
+        "-f rawvideo -pix_fmt bgr24 pipe:1",
+        "-c copy -f mpegts",
+    ]
+
+    cleaned = False
+    for pattern in patterns:
+        try:
+            result = subprocess.run(
+                [pkill_path, "-f", pattern],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if result.returncode == 0:
+                cleaned = True
+        except Exception as exc:  # pragma: no cover - defensive
+            LOGGER.debug("pkill failed for pattern %s: %s", pattern, exc)
+
+    if cleaned:
+        LOGGER.info("Cleared existing rpicam/ffmpeg processes before starting capture.")
+        time.sleep(0.2)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Stream Raspberry Pi camera frames and MSP telemetry.")
     parser.add_argument("--target-host", default="192.168.178.141", help="Ground station host.")
@@ -364,6 +396,8 @@ class RpiCameraStream:
         self._network_sink = network_sink
 
     def start(self) -> None:
+        cleanup_rpicam_processes()
+
         rpicam_path = shutil.which("rpicam-vid") or "/usr/bin/rpicam-vid"
         ffmpeg_path = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
         if not Path(str(rpicam_path)).exists():
