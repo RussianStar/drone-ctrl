@@ -380,7 +380,7 @@ class NetworkClient:
 class LocalRecorder:
     """Persist telemetry locally and keep track of the recorded video artifact."""
 
-    def __init__(self, root: Path, session_slug: str, video_filename: str = "video.mp4") -> None:
+    def __init__(self, root: Path, session_slug: str, video_filename: str = "video.ts") -> None:
         root = root.expanduser()
         root.mkdir(parents=True, exist_ok=True)
 
@@ -466,20 +466,19 @@ class VideoStreamer:
         ffmpeg_common = (
             f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re -fflags nobuffer -flags low_delay "
             "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 "
-            "-use_wallclock_as_timestamps 1 -f h264 -i - -c copy"
+            "-use_wallclock_as_timestamps 1 -f h264 -i - -map 0:v:0 -c copy"
         )
 
         if self._network_sink:
             host, port = self._network_sink
-            tee_outputs = [
-                f"[f=mp4:movflags=+faststart]{shlex.quote(str(self._output_path))}",
-                f"[f=mpegts]udp://{host}:{port}?pkt_size=1316&reuse=1",
-            ]
+            local_output = f"[f=mpegts]{self._output_path}"
+            network_output = f"[f=mpegts:onfail=ignore]udp://{host}:{port}?pkt_size=1316&reuse=1"
+            tee_outputs = [local_output, network_output]
             tee_spec = "|".join(tee_outputs)
             pipeline = f'{base_cmd}| {ffmpeg_common} -f tee "{tee_spec}"'
         else:
             pipeline = (
-                f"{base_cmd}| {ffmpeg_common} -movflags +faststart {shlex.quote(str(self._output_path))}"
+                f"{base_cmd}| {ffmpeg_common} -f mpegts {shlex.quote(str(self._output_path))}"
             )
 
         LOGGER.info("Starting H264 pipeline: %s", pipeline)
