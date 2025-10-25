@@ -8,7 +8,7 @@ REQUIREMENTS_FILE="${ROOT_DIR}/transmitter/requirements.txt"
 LOG_DIR="${ROOT_DIR}/logs"
 LOG_FILE="${LOG_DIR}/transmitter.log"
 
-DEFAULT_TARGET_HOST="${TRANSMITTER_TARGET_HOST:-192.168.178.141}"
+DEFAULT_TARGET_HOST="${TRANSMITTER_TARGET_HOST:-192.168.178.31}"
 has_arg() {
   local key="$1"
   shift

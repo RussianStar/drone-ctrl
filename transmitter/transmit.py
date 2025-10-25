@@ -104,8 +104,8 @@ def cleanup_rpicam_processes() -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Stream Raspberry Pi camera frames and MSP telemetry.")
-    parser.add_argument("--target-host", default="192.168.178.141", help="Ground station host.")
-    parser.add_argument("--target-port", type=int, default=8765, help="Ground station port.")
+    parser.add_argument("--target-host", default="192.168.178.31", help="Ground station host.")
+    parser.add_argument("--target-port", type=int, default=5005, help="Ground station port.")
     parser.add_argument(
         "--protocol",
         choices=("udp", "tcp"),
@@ -119,9 +119,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="rpicam",
         help="Camera source (rpicam, auto, libcamera, v4l2, index, or path).",
     )
-    parser.add_argument("--width", type=int, default=1280, help="Camera frame width.")
-    parser.add_argument("--height", type=int, default=720, help="Camera frame height.")
-    parser.add_argument("--fps", type=float, default=30.0, help="Target frame rate for capture and uplink.")
+    parser.add_argument("--width", type=int, default=640, help="Camera frame width.")
+    parser.add_argument("--height", type=int, default=480, help="Camera frame height.")
+    parser.add_argument("--fps", type=float, default=60.0, help="Target frame rate for capture and uplink.")
     parser.add_argument(
         "--encoding",
         choices=("jpeg", "png", "h264"),
@@ -144,12 +144,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--video-port",
         type=int,
-        default=5000,
+        default=5005,
         help="Destination UDP port for H264 video stream.",
     )
     parser.add_argument("--msp-port", type=str, default="/dev/serial0", help="Serial port exposing MSP telemetry.")
     parser.add_argument("--msp-baud", type=int, default=115200, help="Baud rate for the MSP serial connection.")
-    parser.add_argument("--msp-timeout", type=float, default=0.05, help="Serial read timeout in seconds.")
+    parser.add_argument("--msp-timeout", type=float, default=0.1, help="Serial read timeout in seconds.")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -221,7 +221,10 @@ class TelemetrySampler:
         self._client: Optional[MspClient] = None
         self._rangefinder_supported = True
         self._rangefinder_warned = False
+        self._last_sample: Optional[Dict[str, Any]] = None
         self._last_sample_time: float = 0.0
+        self._min_interval = 0.1  # seconds between fresh MSP polls
+        self._next_error_log: float = 0.0
 
         if not port:
             LOGGER.info("Telemetry disabled (empty MSP port).")
@@ -248,81 +251,16 @@ class TelemetrySampler:
                 "sample_age": 0.0,
             }
 
-        telemetry = {
-            "timestamp": now,
-            "monotonic_timestamp": monotonic_now,
-            "status": "ok",
-        }
-        errors: list[str] = []
+        fresh_sample: Optional[Dict[str, Any]] = None
+        if self._last_sample is None or (monotonic_now - self._last_sample["monotonic_timestamp"]) >= self._min_interval:
+            fresh_sample = self._fetch_once()
+            self._last_sample = fresh_sample
+            self._last_sample_time = fresh_sample["timestamp"]
 
-        try:
-            altitude = self._client.get_altitude()
-        except MspError as exc:
-            altitude = None
-            errors.append(f"altitude: {exc}")
-        except Exception as exc:  # pragma: no cover - defensive
-            altitude = None
-            errors.append(f"altitude: {exc}")
-
-        if altitude is not None:
-            telemetry["altitude_m"] = altitude.altitude_m
-            telemetry["vertical_speed_ms"] = altitude.vertical_speed_ms
-
-        try:
-            attitude = self._client.get_attitude()
-        except MspError as exc:
-            attitude = None
-            errors.append(f"attitude: {exc}")
-        except Exception as exc:  # pragma: no cover - defensive
-            attitude = None
-            errors.append(f"attitude: {exc}")
-
-        if attitude is not None:
-            telemetry["attitude_deg"] = {
-                "roll": attitude.roll_deg,
-                "pitch": attitude.pitch_deg,
-                "yaw": attitude.yaw_deg,
-            }
-
-        try:
-            raw_imu = self._client.get_raw_imu()
-        except MspError as exc:
-            raw_imu = None
-            errors.append(f"raw_imu: {exc}")
-        except Exception as exc:  # pragma: no cover - defensive
-            raw_imu = None
-            errors.append(f"raw_imu: {exc}")
-
-        if raw_imu is not None:
-            telemetry["gyro_dps"] = raw_imu.gyro_dps(self._GYRO_SCALE)
-            telemetry["accel_ms2"] = raw_imu.accel_ms2(self._IMU_SCALE)
-
-        rangefinder_m = self._rangefinder_distance()
-        if rangefinder_m is not None:
-            telemetry["height_over_ground_m"] = rangefinder_m
-            telemetry["height_source"] = "rangefinder"
-        elif altitude is not None:
-            telemetry["height_over_ground_m"] = altitude.altitude_m
-            telemetry["height_source"] = "altitude"
-        else:
-            telemetry["height_over_ground_m"] = None
-            telemetry["height_source"] = "unknown"
-
-        if errors:
-            telemetry["errors"] = errors
-            telemetry["status"] = "partial"
-        elif not (
-            "altitude_m" in telemetry or "attitude_deg" in telemetry or "gyro_dps" in telemetry or rangefinder_m is not None
-        ):
-            telemetry["status"] = "no-data"
-
-        telemetry["captured_at"] = now
-        if self._last_sample_time:
-            telemetry["sample_age"] = now - self._last_sample_time
-        else:
-            telemetry["sample_age"] = 0.0
-        self._last_sample_time = now
-        return telemetry
+        base = dict(self._last_sample if fresh_sample is None else fresh_sample)
+        base["captured_at"] = now
+        base["sample_age"] = max(0.0, now - self._last_sample_time)
+        return base
 
     def _rangefinder_distance(self) -> Optional[float]:
         if self._client is None or not self._rangefinder_supported:
@@ -348,6 +286,70 @@ class TelemetrySampler:
                 LOGGER.debug("Error while closing MSP client: %s", exc)
             finally:
                 self._client = None
+
+    def _fetch_once(self) -> Dict[str, Any]:
+        assert self._client is not None
+
+        timestamp = time.time()
+        monotonic_timestamp = time.monotonic()
+        sample: Dict[str, Any] = {
+            "timestamp": timestamp,
+            "monotonic_timestamp": monotonic_timestamp,
+            "status": "ok",
+        }
+        errors: list[str] = []
+
+        try:
+            altitude = self._client.get_altitude()
+        except MspError as exc:
+            altitude = None
+            errors.append(f"altitude: {exc}")
+        except Exception as exc:  # pragma: no cover - defensive
+            altitude = None
+            errors.append(f"altitude: {exc}")
+        if altitude is not None:
+            sample["altitude_m"] = altitude.altitude_m
+            sample["vertical_speed_ms"] = altitude.vertical_speed_ms
+
+        try:
+            attitude = self._client.get_attitude()
+        except MspError as exc:
+            attitude = None
+            errors.append(f"attitude: {exc}")
+        except Exception as exc:  # pragma: no cover - defensive
+            attitude = None
+            errors.append(f"attitude: {exc}")
+        if attitude is not None:
+            sample["attitude_deg"] = {
+                "roll": attitude.roll_deg,
+                "pitch": attitude.pitch_deg,
+                "yaw": attitude.yaw_deg,
+            }
+
+        rangefinder_m = self._rangefinder_distance()
+        if rangefinder_m is not None:
+            sample["height_over_ground_m"] = rangefinder_m
+            sample["height_source"] = "rangefinder"
+        elif altitude is not None:
+            sample["height_over_ground_m"] = altitude.altitude_m
+            sample["height_source"] = "altitude"
+        else:
+            sample["height_over_ground_m"] = None
+            sample["height_source"] = "unknown"
+
+        if errors:
+            sample["errors"] = errors
+            sample["status"] = "partial"
+            now = time.time()
+            if now >= self._next_error_log:
+                LOGGER.warning("MSP sample errors: %s", ", ".join(errors))
+                self._next_error_log = now + 2.0
+        elif not (
+            "altitude_m" in sample or "attitude_deg" in sample or rangefinder_m is not None
+        ):
+            sample["status"] = "no-data"
+
+        return sample
 
 
 class NetworkClient:
@@ -496,17 +498,17 @@ class RpiCameraStream:
             pipeline = (
                 f"{base_cmd}"
                 f"| tee >(stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re -fflags nobuffer -flags low_delay "
-                f"-thread_queue_size 512 -f h264 -i - -c copy -f mpegts "
+                f"-thread_queue_size 2048 -f h264 -i - -c copy -f mpegts "
                 f"\"udp://{host}:{port}?pkt_size=1316&reuse=1\") "
                 f"| stdbuf -oL -eL {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
-                "-thread_queue_size 512 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
+                "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
                 "-f rawvideo -pix_fmt bgr24 pipe:1"
             )
         else:
             pipeline = (
                 f"{base_cmd}"
                 f"| stdbuf -oL -eL {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
-                "-thread_queue_size 512 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
+                "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
                 "-f rawvideo -pix_fmt bgr24 pipe:1"
             )
         LOGGER.info("Starting rpicam-vid pipeline")
