@@ -1,4 +1,5 @@
 go:
-	git add .
-	git commit -m "dev"
-	git push
+    git add .
+    git commit -m "dev"
+    git push
+    ssh serveradmin@drone 'cd /opt/onboard-cpu && source .venv/bin/activate && ./scripts/run_transmitter.sh --target-host 192.168.178.31 --target-port 8765 --protocol tcp --video-port 5000 --fps 60 --width 640 --height 480 --encoding h264'
