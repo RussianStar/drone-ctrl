@@ -17,22 +17,6 @@
     run_entrypoint: "{{ run_entrypoint | default(true) }}"
 
   tasks:
-    - name: Ensure base packages present
-      ansible.builtin.package:
-        name:
-          - git
-          - curl
-        state: present
-
-    - name: Ensure uv is installed
-      ansible.builtin.shell: |
-        set -e
-        if ! command -v uv >/dev/null 2>&1; then
-          curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh -s --
-        fi
-      args:
-        executable: /bin/sh
-
     - name: Ensure virtual environment exists
       ansible.builtin.command:
         argv:
