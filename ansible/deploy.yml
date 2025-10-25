@@ -4,16 +4,13 @@
   become: true
   gather_facts: false
 
-  vars:
-    repo_path_default: "/srv/onboard-cpu.git"
-    work_tree_default: "/opt/onboard-cpu"
-    pip_index_default: "https://www.piwheels.org/simple"
-    pip_extra_index_default: "https://pypi.org/simple"
-    run_entrypoint: "{{ run_entrypoint | default(true) }}"
-
   tasks:
     - name: Resolve deployment paths
       ansible.builtin.set_fact:
+        repo_path_default: "/srv/onboard-cpu.git"
+        work_tree_default: "/opt/onboard-cpu"
+        pip_index_default: "https://www.piwheels.org/simple"
+        pip_extra_index_default: "https://pypi.org/simple"
         repo_path_resolved: "{{ repo_path | default(repo_path_default) }}"
         work_tree_resolved: "{{ work_tree | default(work_tree_default) }}"
 
@@ -25,6 +22,7 @@
         entrypoint_command_resolved: "{{ entrypoint_command | default(work_tree_resolved + '/scripts/entrypoint.sh') }}"
         entrypoint_target_resolved: "{{ entrypoint_target | default(work_tree_resolved + '/scripts/run_transmitter.sh') }}"
         entrypoint_args_list: "{{ entrypoint_args | default([]) }}"
+        run_entrypoint_resolved: "{{ run_entrypoint | default(true) }}"
 
     - name: Ensure uv is installed
       ansible.builtin.shell: |
@@ -82,7 +80,7 @@
     - name: Build entrypoint argument string
       ansible.builtin.set_fact:
         entrypoint_args_joined: "{{ entrypoint_args_list | map('quote') | join(' ') }}"
-      when: run_entrypoint | bool
+      when: run_entrypoint_resolved | bool
 
     - name: Run entrypoint script
       ansible.builtin.shell: |
@@ -94,6 +92,6 @@
         executable: /bin/bash
         chdir: "{{ work_tree_resolved }}"
       register: entrypoint_run
-      when: run_entrypoint | bool
+      when: run_entrypoint_resolved | bool
       changed_when: entrypoint_run.rc == 0
       failed_when: entrypoint_run.rc != 0
