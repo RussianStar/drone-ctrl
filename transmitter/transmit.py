@@ -97,6 +97,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=40,
         help="Lower bound for adaptive JPEG quality when shrinking UDP payloads.",
     )
+    parser.add_argument(
+        "--video-host",
+        type=str,
+        default=None,
+        help="Destination host for H264 video stream (defaults to --target-host).",
+    )
+    parser.add_argument(
+        "--video-port",
+        type=int,
+        default=5000,
+        help="Destination UDP port for H264 video stream.",
+    )
     parser.add_argument("--msp-port", type=str, default="/dev/serial0", help="Serial port exposing MSP telemetry.")
     parser.add_argument("--msp-baud", type=int, default=115200, help="Baud rate for the MSP serial connection.")
     parser.add_argument("--msp-timeout", type=float, default=0.05, help="Serial read timeout in seconds.")
@@ -338,7 +350,7 @@ class LocalRecorder:
 class RpiCameraStream:
     """Capture frames using rpicam-vid piped through ffmpeg when OpenCV cannot access V4L2."""
 
-    def __init__(self, width: int, height: int, fps: float) -> None:
+    def __init__(self, width: int, height: int, fps: float, network_sink: Optional[Tuple[str, int]] = None) -> None:
         ensure_cv2()
         ensure_numpy()
         self._width = width
@@ -349,6 +361,7 @@ class RpiCameraStream:
         self._stdout = None
         self._stderr_thread: Optional[threading.Thread] = None
         self._stderr_tail: deque[str] = deque(maxlen=50)
+        self._network_sink = network_sink
 
     def start(self) -> None:
         rpicam_path = shutil.which("rpicam-vid") or "/usr/bin/rpicam-vid"
@@ -359,14 +372,30 @@ class RpiCameraStream:
             raise FileNotFoundError("ffmpeg not found; install ffmpeg package")
 
         fps_rounded = max(1, int(round(self._fps)))
-        pipeline = (
+        base_cmd = (
             f"{rpicam_path} -n -t 0 "
             f"--width {self._width} --height {self._height} --framerate {fps_rounded} "
             "--codec h264 --inline --intra 5 --profile baseline --denoise cdn_off -o - "
-            f"| {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
-            "-thread_queue_size 256 -f h264 -i - "
-            "-f rawvideo -pix_fmt bgr24 pipe:1"
         )
+
+        if self._network_sink:
+            host, port = self._network_sink
+            pipeline = (
+                f"{base_cmd}"
+                f"| tee >(ffmpeg -loglevel warning -fflags nobuffer -flags low_delay "
+                f"-thread_queue_size 512 -f h264 -i - -c copy -f mpegts "
+                f"\"udp://{host}:{port}?pkt_size=1316&reuse=1\") "
+                f"| {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
+                "-thread_queue_size 256 -f h264 -i - "
+                "-f rawvideo -pix_fmt bgr24 pipe:1"
+            )
+        else:
+            pipeline = (
+                f"{base_cmd}"
+                f"| {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
+                "-thread_queue_size 256 -f h264 -i - "
+                "-f rawvideo -pix_fmt bgr24 pipe:1"
+            )
         LOGGER.info("Starting rpicam-vid pipeline")
         LOGGER.debug("rpicam pipeline command: %s", pipeline)
         self._proc = subprocess.Popen(
@@ -447,7 +476,14 @@ class RpiCameraStream:
         return bytes(buffer)
 
 
-def start_camera_stream(camera_arg: str, width: int, height: int, fps: float) -> tuple[object, Dict[str, Any]]:
+def start_camera_stream(
+    camera_arg: str,
+    width: int,
+    height: int,
+    fps: float,
+    *,
+    h264_sink: Optional[Tuple[str, int]] = None,
+) -> tuple[object, Dict[str, Any]]:
     """Determine the best available capture backend for the current host."""
 
     ensure_cv2()
@@ -460,7 +496,7 @@ def start_camera_stream(camera_arg: str, width: int, height: int, fps: float) ->
     def try_rpicam(label: str) -> tuple[object, Dict[str, Any]]:
         nonlocal tried_rpicam
         tried_rpicam = True
-        rpi_camera = RpiCameraStream(width, height, fps)
+        rpi_camera = RpiCameraStream(width, height, fps, network_sink=h264_sink)
         rpi_camera.start()
         meta = {
             "mode": "rpicam_ffmpeg",
@@ -469,6 +505,12 @@ def start_camera_stream(camera_arg: str, width: int, height: int, fps: float) ->
             "height": height,
             "fps": fps,
         }
+        if h264_sink:
+            meta["network_sink"] = {
+                "host": h264_sink[0],
+                "port": h264_sink[1],
+                "protocol": "udp",
+            }
         LOGGER.info("Camera started using %s", label)
         return rpi_camera, meta
 
@@ -558,13 +600,35 @@ def run(args: argparse.Namespace) -> None:
     width, height = args.width, args.height
     fps = args.fps if args.fps > 0 else 30.0
     frame_period = 1.0 / fps if fps > 0 else 0.0
+    video_host = args.video_host or args.target_host
+    h264_sink: Optional[Tuple[str, int]] = None
+    if args.encoding == "h264":
+        if args.no_stream:
+            LOGGER.info("H264 video streaming disabled (--no-stream supplied).")
+        elif args.protocol != "udp":
+            LOGGER.warning(
+                "H264 video streaming currently supports UDP only; disabling network video (protocol=%s).",
+                args.protocol,
+            )
+        else:
+            h264_sink = (video_host, args.video_port)
+    min_jpeg_quality = max(5, min(args.min_jpeg_quality, args.jpeg_quality))
+    network_downscale_width = max(0, args.network_downscale_width) if args.encoding != "h264" else 0
 
     telemetry = TelemetrySampler(args.msp_port, args.msp_baud, args.msp_timeout)
     try:
-        camera, camera_meta = start_camera_stream(args.camera, width, height, fps)
+        camera, camera_meta = start_camera_stream(args.camera, width, height, fps, h264_sink=h264_sink)
     except Exception:
         telemetry.close()
         raise
+
+    if h264_sink and camera_meta.get("mode") != "rpicam_ffmpeg":
+        LOGGER.warning(
+            "H264 network streaming requested but camera backend '%s' does not support the rpicam pipeline. "
+            "Disabling H264 network stream.",
+            camera_meta.get("mode"),
+        )
+        h264_sink = None
 
     start_monotonic = time.monotonic()
     start_wall = time.time()
@@ -590,6 +654,20 @@ def run(args: argparse.Namespace) -> None:
         "session_dir": str(recorder.session_dir),
     }
     metadata["camera"] = camera_meta
+    metadata["video_stream"] = {
+        "enabled": bool(h264_sink),
+        "host": video_host if h264_sink else None,
+        "port": args.video_port if h264_sink else None,
+        "protocol": "udp" if h264_sink else None,
+        "encoding": "h264" if h264_sink else None,
+    }
+    metadata["telemetry_stream"] = {
+        "enabled": not args.no_stream,
+        "host": None if args.no_stream else args.target_host,
+        "port": None if args.no_stream else args.target_port,
+        "protocol": None if args.no_stream else args.protocol,
+        "payload_encoding": "json_h264" if args.encoding == "h264" else args.encoding,
+    }
 
     network_client: Optional[NetworkClient] = None
     if not args.no_stream:
@@ -643,18 +721,7 @@ def run(args: argparse.Namespace) -> None:
             recorder.record(frame.image, telemetry_entry)
 
             if network_client is not None:
-                network_image = frame.image
-                if current_network_resize is not None:
-                    network_image = cv2.resize(
-                        frame.image,
-                        current_network_resize,
-                        interpolation=cv2.INTER_AREA,
-                    )
-
-                attempt_quality = current_network_quality
-                while True:
-                    encoded_frame = encode_frame(network_image, args.encoding, attempt_quality)
-                    image_base64 = base64.b64encode(encoded_frame).decode("ascii")
+                if args.encoding == "h264":
                     payload = {
                         "type": "frame",
                         "session_id": session_id,
@@ -665,66 +732,99 @@ def run(args: argparse.Namespace) -> None:
                         "sent_timestamp": time.time(),
                         "telemetry": telemetry_sample,
                         "encoding": args.encoding,
-                        "image_base64": image_base64,
-                        "network": {
-                            "quality": attempt_quality if args.encoding == "jpeg" else None,
-                            "resolution": {
-                                "width": network_image.shape[1],
-                                "height": network_image.shape[0],
-                            },
+                        "video_stream": {
+                            "host": video_host if h264_sink else None,
+                            "port": args.video_port if h264_sink else None,
+                            "protocol": "udp" if h264_sink else None,
                         },
                     }
-
                     try:
                         network_client.send(payload)
-                        if attempt_quality != current_network_quality:
-                            LOGGER.info(
-                                "Adjusted network JPEG quality to %d (previous %d)",
-                                attempt_quality,
-                                current_network_quality,
-                            )
-                            current_network_quality = attempt_quality
-                        break
-                    except RuntimeError as exc:
-                        message = str(exc).lower()
-                        if args.protocol == "udp" and "payload too large" in message:
-                            if args.encoding == "jpeg" and attempt_quality > min_jpeg_quality:
-                                next_quality = max(min_jpeg_quality, attempt_quality - 10)
-                                if next_quality != attempt_quality:
-                                    LOGGER.warning(
-                                        "Frame %d UDP payload too large (%d bytes); reducing JPEG quality %d -> %d",
-                                        frame_index,
-                                        len(encoded_frame),
-                                        attempt_quality,
-                                        next_quality,
-                                    )
-                                    attempt_quality = next_quality
-                                    continue
-                            if (
-                                network_downscale_width > 0
-                                and current_network_resize is None
-                                and frame.image.shape[1] > network_downscale_width
-                            ):
-                                new_w = network_downscale_width
-                                new_h = max(1, int(frame.image.shape[0] * new_w / frame.image.shape[1]))
-                                current_network_resize = (new_w, new_h)
-                                network_image = cv2.resize(
-                                    frame.image,
-                                    current_network_resize,
-                                    interpolation=cv2.INTER_AREA,
-                                )
-                                attempt_quality = args.jpeg_quality
-                                LOGGER.warning(
-                                    "Downscaling network stream to %dx%d to stay within UDP payload limits",
-                                    new_w,
-                                    new_h,
-                                )
-                                continue
-                        LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
-                        break
                     except Exception as exc:
-                        LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
-                        break
+                        LOGGER.error("Failed to send telemetry frame %d: %s", frame_index, exc)
+                else:
+                    network_image = frame.image
+                    if current_network_resize is not None:
+                        network_image = cv2.resize(
+                            frame.image,
+                            current_network_resize,
+                            interpolation=cv2.INTER_AREA,
+                        )
+
+                    attempt_quality = current_network_quality
+                    while True:
+                        encoded_frame = encode_frame(network_image, args.encoding, attempt_quality)
+                        image_base64 = base64.b64encode(encoded_frame).decode("ascii")
+                        payload = {
+                            "type": "frame",
+                            "session_id": session_id,
+                            "frame_index": frame_index,
+                            "frame_timestamp": frame_timestamp,
+                            "frame_timestamp_unix": frame_unix,
+                            "frame_dt": frame_dt,
+                            "sent_timestamp": time.time(),
+                            "telemetry": telemetry_sample,
+                            "encoding": args.encoding,
+                            "image_base64": image_base64,
+                            "network": {
+                                "quality": attempt_quality if args.encoding == "jpeg" else None,
+                                "resolution": {
+                                    "width": network_image.shape[1],
+                                    "height": network_image.shape[0],
+                                },
+                            },
+                        }
+
+                        try:
+                            network_client.send(payload)
+                            if attempt_quality != current_network_quality:
+                                LOGGER.info(
+                                    "Adjusted network JPEG quality to %d (previous %d)",
+                                    attempt_quality,
+                                    current_network_quality,
+                                )
+                                current_network_quality = attempt_quality
+                            break
+                        except RuntimeError as exc:
+                            message = str(exc).lower()
+                            if args.protocol == "udp" and "payload too large" in message:
+                                if args.encoding == "jpeg" and attempt_quality > min_jpeg_quality:
+                                    next_quality = max(min_jpeg_quality, attempt_quality - 10)
+                                    if next_quality != attempt_quality:
+                                        LOGGER.warning(
+                                            "Frame %d UDP payload too large (%d bytes); reducing JPEG quality %d -> %d",
+                                            frame_index,
+                                            len(encoded_frame),
+                                            attempt_quality,
+                                            next_quality,
+                                        )
+                                        attempt_quality = next_quality
+                                        continue
+                                if (
+                                    network_downscale_width > 0
+                                    and current_network_resize is None
+                                    and frame.image.shape[1] > network_downscale_width
+                                ):
+                                    new_w = network_downscale_width
+                                    new_h = max(1, int(frame.image.shape[0] * new_w / frame.image.shape[1]))
+                                    current_network_resize = (new_w, new_h)
+                                    network_image = cv2.resize(
+                                        frame.image,
+                                        current_network_resize,
+                                        interpolation=cv2.INTER_AREA,
+                                    )
+                                    attempt_quality = args.jpeg_quality
+                                    LOGGER.warning(
+                                        "Downscaling network stream to %dx%d to stay within UDP payload limits",
+                                        new_w,
+                                        new_h,
+                                    )
+                                    continue
+                            LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
+                            break
+                        except Exception as exc:
+                            LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
+                            break
 
             frame_index += 1
             previous_timestamp = frame_timestamp

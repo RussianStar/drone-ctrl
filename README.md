@@ -93,13 +93,30 @@ The repository now exposes an explicit split between the **transmitter** (drone 
      - Use `--max-sessions N` to stop automatically after serving `N` connections; `--video-codec` selects the muxer. Drop `--protocol udp` to remain on TCP.
   - Start streaming from the drone (UDP is the default protocol):
      ```bash
+   scripts/run_transmitter.sh \
+       --target-host <ground-ip> --target-port 8765 --protocol udp \
+        --width 640 --height 480 --fps 30 \
+        --encoding jpeg --jpeg-quality 85
+   ```
+   - UDP keeps latency low; large frames that exceed a single datagram are skipped (switch to TCP with `--protocol tcp` if you need lossless PNG uplink).
+   - Local recording remains active even while streaming so you can retrieve the original dataset later.
+   - Prefer H.264 on constrained links:
+     ```bash
      scripts/run_transmitter.sh \
-         --target-host <ground-ip> --target-port 8765 --protocol udp \
-         --width 640 --height 480 --fps 30 \
-         --encoding jpeg --jpeg-quality 85
+         --target-host <ground-ip> --target-port 8765 --protocol tcp \
+         --video-port 5000 --encoding h264 --fps 30
      ```
-     - UDP keeps latency low; large frames that exceed a single datagram are skipped (switch to TCP with `--protocol tcp` if you need lossless PNG uplink).
-     - Local recording remains active even while streaming so you can retrieve the original dataset later.
+     - Telemetry continues over TCP (JSON frames without embedded images).
+     - The camera pipeline simultaneously multicasts H.264 over UDP (`udp://<ground-ip>:5000`). On the ground station, monitor or record with:
+       ```bash
+       ffplay -fflags nobuffer -flags low_delay "udp://0.0.0.0:5000?overrun_nonfatal=1&fifo_size=50000000"
+       ```
+       or
+       ```bash
+       ffmpeg -i "udp://0.0.0.0:5000?overrun_nonfatal=1&fifo_size=50000000" -c copy ground_runs/video-network.mp4
+       ```
+     - The transmitter still records the full-resolution run locally; only the network copy is recompressed.
+     - Override the H.264 destination with `--video-host`/`--video-port` when the receiver listens elsewhere.
 
 Both scripts rely only on Python's standard library plus `opencv-python`, which is already required for the existing mission-control tooling. The uplink path uses newline-delimited JSON; swapping in a different ground-station service or protocol is straightforward.
 
@@ -110,6 +127,7 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 - Streaming stays compatible with `receiver/receive.py`; the JSON payloads (`hello` + `frame`) are unchanged.
 - Use `--status-interval` (default 1 s) to keep an eye on live progress messages, and `--no-stream` when you want to capture locally without an uplink.
 - Fine-tune bandwidth with `--jpeg-quality`, `--min-jpeg-quality`, and `--network-downscale-width` (set to 0 to disable resizing); these only affect the network copy, not the on-disk recording.
+- Select `--encoding h264` when you want the network video as H.264: telemetry still arrives via JSON, while the camera pipeline delivers H.264 directly to `--video-host/--video-port`.
 - JPEG remains the default uplink encoding; switch to `--encoding png` if you prefer lossless frames.
 
 ### Deployment Notes
