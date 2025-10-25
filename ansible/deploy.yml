@@ -5,15 +5,20 @@
   gather_facts: false
 
   vars:
-    repo_path: "{{ repo_path | default('/srv/onboard-cpu.git') }}"
-    work_tree: "{{ work_tree | default('/opt/onboard-cpu') }}"
-    venv_path: "{{ venv_path | default(work_tree + '/.venv') }}"
-    requirements_file: "{{ requirements_file | default(work_tree + '/transmitter/requirements.txt') }}"
-    pip_index_url: "{{ pip_index_url | default('https://www.piwheels.org/simple') }}"
-    pip_extra_index_url: "{{ pip_extra_index_url | default('https://pypi.org/simple') }}"
-    entrypoint_command: "{{ work_tree }}/scripts/entrypoint.sh"
-    entrypoint_target: "{{ entrypoint_target | default(work_tree + '/scripts/run_transmitter.sh') }}"
-    entrypoint_args_list: "{{ entrypoint_args | default([]) }}"
+    repo_path_default: "/srv/onboard-cpu.git"
+    work_tree_default: "/opt/onboard-cpu"
+    pip_index_default: "https://www.piwheels.org/simple"
+    pip_extra_index_default: "https://pypi.org/simple"
+
+    repo_path_resolved: "{{ repo_path if (repo_path is defined) else repo_path_default }}"
+    work_tree_resolved: "{{ work_tree if (work_tree is defined) else work_tree_default }}"
+    venv_path_resolved: "{{ venv_path if (venv_path is defined) else work_tree_resolved + '/.venv' }}"
+    requirements_file_resolved: "{{ requirements_file if (requirements_file is defined) else work_tree_resolved + '/transmitter/requirements.txt' }}"
+    pip_index_url_resolved: "{{ pip_index_url if (pip_index_url is defined) else pip_index_default }}"
+    pip_extra_index_url_resolved: "{{ pip_extra_index_url if (pip_extra_index_url is defined) else pip_extra_index_default }}"
+    entrypoint_command: "{{ entrypoint_command if (entrypoint_command is defined) else work_tree_resolved + '/scripts/entrypoint.sh' }}"
+    entrypoint_target_resolved: "{{ entrypoint_target if (entrypoint_target is defined) else work_tree_resolved + '/scripts/run_transmitter.sh' }}"
+    entrypoint_args_list: "{{ entrypoint_args if (entrypoint_args is defined) else [] }}"
     run_entrypoint: "{{ run_entrypoint | default(true) }}"
 
   tasks:
@@ -22,29 +27,30 @@
         argv:
           - uv
           - venv
-          - "{{ venv_path }}"
+          - "{{ venv_path_resolved }}"
       args:
-        creates: "{{ venv_path }}/bin/python"
-        chdir: "{{ work_tree }}"
+        creates: "{{ venv_path_resolved }}/bin/python"
+        chdir: "{{ work_tree_resolved }}"
 
     - name: Build uv pip install arguments
       ansible.builtin.set_fact:
         uv_pip_args: >-
           {{ [
                 'uv', 'pip', 'install',
-                '--python', venv_path + '/bin/python',
+                '--python', venv_path_resolved + '/bin/python',
                 '--no-build',
-                '--index-url', pip_index_url,
-                '-r', requirements_file
+                '--index-url', pip_index_url_resolved,
+                '--only-binary=:all:',
+                '-r', requirements_file_resolved
              ] +
-             (pip_extra_index_url | ternary(['--extra-index-url', pip_extra_index_url], []))
+             (pip_extra_index_url_resolved | ternary(['--extra-index-url', pip_extra_index_url_resolved], []))
           }}
 
     - name: Install Python dependencies with uv (wheel-only)
       ansible.builtin.command:
         argv: "{{ uv_pip_args }}"
       args:
-        chdir: "{{ work_tree }}"
+        chdir: "{{ work_tree_resolved }}"
 
     - name: Ensure capture directory exists
       ansible.builtin.file:
@@ -56,7 +62,7 @@
 
     - name: Ensure entrypoint scripts are executable
       ansible.builtin.file:
-        path: "{{ work_tree }}/{{ item }}"
+        path: "{{ work_tree_resolved }}/{{ item }}"
         mode: "0755"
       loop:
         - scripts/run_transmitter.sh
@@ -71,9 +77,9 @@
       ansible.builtin.command:
         argv: "{{ entrypoint_argv }}"
       args:
-        chdir: "{{ work_tree }}"
+        chdir: "{{ work_tree_resolved }}"
       environment:
-        ENTRYPOINT_TARGET: "{{ entrypoint_target }}"
+        ENTRYPOINT_TARGET: "{{ entrypoint_target_resolved }}"
       register: entrypoint_run
       when: run_entrypoint | bool
       changed_when: entrypoint_run.rc == 0
