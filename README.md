@@ -106,6 +106,7 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 - Use the camera control flags (`--auto-exposure/--exposure/--gain/--auto-white-balance/--white-balance-temp/--saturation`) to lock the sensor before capture and guarantee consistent illumination for flow.
 - Switch to `--encoding png` when you need lossless frames; otherwise keep `--encoding jpeg --jpeg-quality 95-100` for a balance between bandwidth and detail.
 - Each receiver session now records `telemetry.jsonl`, `video.mp4`, `frames/`, and a rich `metadata.json` mirroring the dataset layout expected by the optical-flow tooling, including `target_hz`, capture offsets, calibration, and camera property readbacks.
+- Add `--verbose` when launching the transmitter to log MSP connection attempts, camera properties, and periodic telemetry samples for debugging.
 
 ### Deployment Notes
 

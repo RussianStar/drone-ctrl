@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import logging
 import math
 import socket
 import sys
@@ -36,6 +37,9 @@ except Exception as exc:  # pragma: no cover - optional dependency
     CV2_IMPORT_ERROR = exc
 else:
     CV2_IMPORT_ERROR = None
+
+
+logger = logging.getLogger("transmitter")
 
 
 def resolve_backend(name: Optional[str]) -> Optional[int]:
@@ -151,6 +155,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional file to persist session metadata (useful for debugging).",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable verbose logging (camera + telemetry diagnostics).",
+    )
     return parser
 
 
@@ -175,6 +184,23 @@ def load_calibration(path: Optional[Path]) -> Optional[dict[str, Any]]:
     if not isinstance(content, dict):
         raise ValueError("Camera calibration JSON must describe an object")
     return content
+
+
+def resolve_backend(name: Optional[str]) -> Optional[int]:
+    if cv2 is None or name is None:
+        return None
+    key = name.lower()
+    mapping = {
+        "gstreamer": getattr(cv2, "CAP_GSTREAMER", None),
+        "v4l2": getattr(cv2, "CAP_V4L2", None),
+        "ffmpeg": getattr(cv2, "CAP_FFMPEG", None),
+        "any": getattr(cv2, "CAP_ANY", None),
+    }
+    value = mapping.get(key)
+    if value is None:
+        available = ", ".join(k for k, v in mapping.items() if v is not None)
+        raise ValueError(f"Unsupported camera backend '{name}'. Available: {available or 'none in this build'}")
+    return value
 
 
 def build_camera_controls(args: argparse.Namespace) -> Dict[str, Any]:
@@ -260,18 +286,21 @@ class TelemetrySampler:
         self._min_altitude = min_altitude
         self._client: Optional[MspClient] = None
         self._telemetry_disabled = not port
+        self._logged_first_sample = False
 
         if not self._telemetry_disabled:
             try:
+                logger.info("Attempting MSP connection on %s @ %s baud", port, baud)
                 self._client = create_serial_client(port, baud, timeout=timeout)
+                logger.info("MSP connection established on %s", port)
             except Exception as exc:
-                print(f"[telemetry] MSP connection failed ({port} @ {baud}): {exc}", file=sys.stderr)
+                logger.error("MSP connection failed (%s @ %s): %s", port, baud, exc)
                 self._telemetry_disabled = True
 
     def capture(self) -> Dict[str, object]:
         timestamp = time.time()
         if self._telemetry_disabled:
-            return {
+            sample = {
                 "timestamp": timestamp,
                 "altitude_m": self._min_altitude,
                 "altitude_source": "fallback",
@@ -280,6 +309,10 @@ class TelemetrySampler:
                 "gyro_rad_s": (0.0, 0.0, 0.0),
                 "accel_ms2": (0.0, 0.0, 0.0),
             }
+            if not self._logged_first_sample:
+                logger.debug("Telemetry fallback sample: %s", sample)
+                self._logged_first_sample = True
+            return sample
 
         client = self._client
         imu = safe_raw_imu(client)
@@ -314,7 +347,7 @@ class TelemetrySampler:
                 cp * cr,
             ]
 
-        return {
+        sample = {
             "timestamp": timestamp,
             "altitude_m": altitude_m,
             "altitude_source": "msp" if altitude else "fallback",
@@ -323,6 +356,10 @@ class TelemetrySampler:
             "gyro_rad_s": gyro_rad,
             "accel_ms2": accel_ms2,
         }
+        if not self._logged_first_sample:
+            logger.debug("Telemetry first sample: %s", sample)
+            self._logged_first_sample = True
+        return sample
 
     def close(self) -> None:
         if self._client:
@@ -504,22 +541,30 @@ def transmit(args: argparse.Namespace) -> None:
     try:
         camera.start()
     except RuntimeError as exc:
-        print(f"[camera] {exc}", file=sys.stderr)
+        logger.error("Camera failed to start: %s", exc)
         if args.camera_pipeline is None:
             hint_pipeline = (
                 f"libcamerasrc ! video/x-raw,width={width},height={height},framerate={int(args.hz)}/1 ! "
                 "videoconvert ! appsink"
             )
-            print(
-                "[camera] Hint: on Raspberry Pi, try supplying "
-                f"--camera-pipeline \"{hint_pipeline}\" and --camera-backend gstreamer.",
-                file=sys.stderr,
+            logger.error(
+                "Hint: on Raspberry Pi, try --camera-pipeline \"%s\" --camera-backend gstreamer.",
+                hint_pipeline,
             )
         return
 
     calibration = load_calibration(args.camera_calibration)
     camera_controls = build_camera_controls(args)
     camera_properties = collect_camera_properties(camera)
+    if camera_controls:
+        logger.info("Applied camera controls: %s", camera_controls)
+    logger.info(
+        "Camera ready (source=%s, backend=%s, pipeline=%s)",
+        camera_source,
+        args.camera_backend or "auto",
+        args.camera_pipeline or "n/a",
+    )
+    logger.debug("Camera properties: %s", camera_properties)
     clock_offset = time.time() - time.monotonic()
 
     telemetry = TelemetrySampler(
@@ -625,6 +670,8 @@ def transmit(args: argparse.Namespace) -> None:
                 "frame_dt": frame_dt,
                 "telemetry": telemetry_sample,
             }
+            if args.verbose and frame_index % max(1, int(args.hz or 1)) == 0:
+                logger.debug("Telemetry sample frame %d: %s", frame_index, telemetry_entry)
             local_recorder.record(frame_image=frame.image, telemetry_entry=telemetry_entry)
 
             if network is not None:
@@ -665,6 +712,11 @@ def transmit(args: argparse.Namespace) -> None:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    logger.info("Transmitter starting with args: %s", args)
     transmit(args)
     return 0
 
