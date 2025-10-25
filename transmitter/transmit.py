@@ -38,6 +38,22 @@ else:
     CV2_IMPORT_ERROR = None
 
 
+def resolve_backend(name: Optional[str]) -> Optional[int]:
+    if cv2 is None or name is None:
+        return None
+    normalized = name.lower()
+    mapping = {
+        "gstreamer": getattr(cv2, "CAP_GSTREAMER", None),
+        "v4l2": getattr(cv2, "CAP_V4L2", None),
+        "any": getattr(cv2, "CAP_ANY", None),
+        "ffmpeg": getattr(cv2, "CAP_FFMPEG", None),
+    }
+    value = mapping.get(normalized)
+    if value is None:
+        raise ValueError(f"Unsupported camera backend '{name}'. Available: {', '.join(k for k, v in mapping.items() if v is not None)}")
+    return value
+
+
 def ensure_cv2() -> None:
     if cv2 is None:
         raise RuntimeError("opencv-python is required for video transmission") from CV2_IMPORT_ERROR
@@ -56,6 +72,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hz", type=float, default=30.0, help="Target frame send rate.")
     parser.add_argument("--camera", type=str, default="0", help="Camera source index or path.")
     parser.add_argument("--resolution", type=str, default="640x480", help="Camera resolution as WIDTHxHEIGHT.")
+    parser.add_argument(
+        "--camera-pipeline",
+        type=str,
+        default=None,
+        help="Custom GStreamer pipeline string for cv2.VideoCapture (forces CAP_GSTREAMER).",
+    )
+    parser.add_argument(
+        "--camera-backend",
+        type=str,
+        default=None,
+        help="Optional OpenCV backend override (e.g. gstreamer, v4l2, any).",
+    )
     parser.add_argument("--fov", type=float, default=160.0, help="Camera horizontal field of view in degrees.")
     parser.add_argument("--tilt", type=float, default=45.0, help="Camera downward tilt in degrees.")
     parser.add_argument(
@@ -454,11 +482,17 @@ def transmit(args: argparse.Namespace) -> None:
     session_id = args.session_id or uuid.uuid4().hex
     params = OpticalFlowParameters(fov_deg=args.fov, mount_tilt_deg=args.tilt)
 
+    backend = resolve_backend(args.camera_backend)
+    gstreamer_pipeline = args.camera_pipeline
+    camera_source = derive_camera_source(args.camera) if not gstreamer_pipeline else args.camera
+
     camera_config = CameraConfig(
-        source=derive_camera_source(args.camera),
+        source=camera_source,
         resolution=(width, height),
         fov_deg=params.fov_deg,
         mount_tilt_deg=params.mount_tilt_deg,
+        backend=backend,
+        gstreamer_pipeline=gstreamer_pipeline,
         auto_exposure=args.auto_exposure,
         exposure=args.exposure,
         gain=args.gain,
@@ -467,7 +501,21 @@ def transmit(args: argparse.Namespace) -> None:
         saturation=args.saturation,
     )
     camera = CameraStream(camera_config)
-    camera.start()
+    try:
+        camera.start()
+    except RuntimeError as exc:
+        print(f"[camera] {exc}", file=sys.stderr)
+        if args.camera_pipeline is None:
+            hint_pipeline = (
+                f"libcamerasrc ! video/x-raw,width={width},height={height},framerate={int(args.hz)}/1 ! "
+                "videoconvert ! appsink"
+            )
+            print(
+                "[camera] Hint: on Raspberry Pi, try supplying "
+                f"--camera-pipeline \"{hint_pipeline}\" and --camera-backend gstreamer.",
+                file=sys.stderr,
+            )
+        return
 
     calibration = load_calibration(args.camera_calibration)
     camera_controls = build_camera_controls(args)
@@ -495,6 +543,8 @@ def transmit(args: argparse.Namespace) -> None:
         "hz": args.hz,
         "target_dt": loop_period,
         "camera_source": args.camera,
+        "camera_pipeline": gstreamer_pipeline,
+        "camera_backend": args.camera_backend,
         "encoding": args.encoding,
         "jpeg_quality": args.jpeg_quality if args.encoding == "jpeg" else None,
         "fov_deg": args.fov,

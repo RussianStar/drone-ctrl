@@ -78,6 +78,7 @@ The repository now exposes an explicit split between the **transmitter** (drone 
    ```
    - Defaults to **local recording only**; each run writes `video.mp4`, `telemetry.jsonl`, and `metadata.json` under `/home/serveradmin/captures/<timestamp>_<session>/`.
    - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
+   - Pass `--camera-pipeline "libcamerasrc ! video/x-raw,width=640,height=480,framerate=30/1 ! videoconvert ! appsink"` (plus `--camera-backend gstreamer`) if you capture through the libcamera stack instead of V4L2.
    - Metadata captures the applied camera controls, calibration, and target cadence so the folder can be copied straight into the optical-flow tooling.
 
 2. **(Optional) Stream live to the ground station**
@@ -114,3 +115,7 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
   3. Launches `transmitter/transmit.py` with any CLI arguments you append to the unit.
 - Ensure the host has the `uv` binary preinstalled (e.g. `pipx install uv`) since the launcher relies on it.
 - The script also pre-creates `/home/serveradmin/captures` to keep datasets in a predictable location for retrieval.
+- To locate the correct camera or craft a compatible pipeline:
+  1. Run `libcamera-hello --list-cameras` to enumerate sensors recognised by the Pi stack.
+  2. Dry-run your pipeline with `rpicam-vid -n -t 5000 --width 640 --height 480 --framerate 30 --codec libav --libav-format mpegts -o /dev/null`.
+  3. Translate the working command into a GStreamer pipeline for OpenCV, e.g. `libcamerasrc ! video/x-raw,width=640,height=480,framerate=30/1 ! videoconvert ! appsink`, then feed it to `--camera-pipeline` (plus `--camera-backend gstreamer`).

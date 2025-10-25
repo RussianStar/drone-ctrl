@@ -21,6 +21,8 @@ class CameraConfig:
     resolution: tuple[int, int] = (640, 480)
     fov_deg: float = 160.0
     mount_tilt_deg: float = 45.0
+    backend: Optional[int] = None
+    gstreamer_pipeline: Optional[str] = None
     auto_exposure: Optional[bool] = None
     exposure: Optional[float] = None
     gain: Optional[float] = None
@@ -44,10 +46,26 @@ class CameraStream:
     def start(self) -> None:
         if cv2 is None:
             raise RuntimeError("opencv-python is required for camera streaming")
-        self._capture = cv2.VideoCapture(self.config.source)
+        backend = self.config.backend
+        if self.config.gstreamer_pipeline:
+            # Default to GStreamer backend if available.
+            if backend is None and hasattr(cv2, "CAP_GSTREAMER"):
+                backend = getattr(cv2, "CAP_GSTREAMER")
+            if backend is None:
+                raise RuntimeError("GStreamer backend unavailable in current OpenCV build")
+            self._capture = cv2.VideoCapture(self.config.gstreamer_pipeline, backend)
+        elif backend is not None:
+            self._capture = cv2.VideoCapture(self.config.source, backend)
+        else:
+            self._capture = cv2.VideoCapture(self.config.source)
+
+        if not self._capture or not self._capture.isOpened():
+            raise RuntimeError(f"Failed to open camera source {self.config.source}")
+
         width, height = self.config.resolution
-        self._capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        self._capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        if not self.config.gstreamer_pipeline:
+            self._capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            self._capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self._apply_property_bool(cv2.CAP_PROP_AUTO_EXPOSURE, self.config.auto_exposure, "auto_exposure")
         self._apply_property_float(cv2.CAP_PROP_EXPOSURE, self.config.exposure, "exposure")
         self._apply_property_float(cv2.CAP_PROP_GAIN, self.config.gain, "gain")
