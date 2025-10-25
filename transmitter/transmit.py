@@ -122,19 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--width", type=int, default=640, help="Camera frame width.")
     parser.add_argument("--height", type=int, default=480, help="Camera frame height.")
     parser.add_argument("--fps", type=float, default=60.0, help="Target frame rate for capture and uplink.")
-    parser.add_argument(
-        "--encoding",
-        choices=("jpeg", "png", "h264"),
-        default="h264",
-        help="Image encoding for the uplink payload (h264 streams video over UDP).",
-    )
-    parser.add_argument("--jpeg-quality", type=int, default=90, help="JPEG quality (0-100) when encoding frames.")
-    parser.add_argument(
-        "--min-jpeg-quality",
-        type=int,
-        default=40,
-        help="Lower bound for adaptive JPEG quality when shrinking UDP payloads.",
-    )
+    parser.add_argument("--encoding", choices=("h264",), default="h264", help="Video encoding (fixed to h264).")
     parser.add_argument(
         "--video-host",
         type=str,
@@ -155,12 +143,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("/home/serveradmin/captures"),
         help="Directory for local video + telemetry captures.",
-    )
-    parser.add_argument(
-        "--network-downscale-width",
-        type=int,
-        default=640,
-        help="Downscale network stream to this width when UDP payloads exceed the datagram limit (0 to disable).",
     )
     parser.add_argument(
         "--status-interval",
@@ -481,22 +463,24 @@ class VideoStreamer:
             "--codec h264 --inline --intra 5 --profile baseline --denoise cdn_off -o - "
         )
 
-        local_sink = (
-            f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
-            "-thread_queue_size 2048 -f h264 -i - -c copy "
-            f"-movflags +faststart {shlex.quote(str(self._output_path))}"
+        ffmpeg_common = (
+            f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re -fflags nobuffer -flags low_delay "
+            "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 "
+            "-use_wallclock_as_timestamps 1 -f h264 -i - -c copy"
         )
 
         if self._network_sink:
             host, port = self._network_sink
-            network_sink = (
-                f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re -fflags nobuffer -flags low_delay "
-                "-thread_queue_size 2048 -f h264 -i - -c copy -f mpegts "
-                f"\"udp://{host}:{port}?pkt_size=1316&reuse=1\""
-            )
-            pipeline = f"{base_cmd}| tee >({network_sink}) >({local_sink}) > /dev/null"
+            tee_outputs = [
+                f"[f=mp4:movflags=+faststart]{shlex.quote(str(self._output_path))}",
+                f"[f=mpegts]udp://{host}:{port}?pkt_size=1316&reuse=1",
+            ]
+            tee_spec = "|".join(tee_outputs)
+            pipeline = f'{base_cmd}| {ffmpeg_common} -f tee "{tee_spec}"'
         else:
-            pipeline = f"{base_cmd}| {local_sink}"
+            pipeline = (
+                f"{base_cmd}| {ffmpeg_common} -movflags +faststart {shlex.quote(str(self._output_path))}"
+            )
 
         LOGGER.info("Starting H264 pipeline: %s", pipeline)
         self._proc = subprocess.Popen(
@@ -531,7 +515,11 @@ class VideoStreamer:
                 except subprocess.TimeoutExpired:
                     self._proc.kill()
         finally:
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=1.0)
+                self._stderr_thread = None
             self._proc = None
+            cleanup_rpicam_processes()
 
     def _drain_stderr(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
@@ -821,6 +809,7 @@ def run(args: argparse.Namespace) -> None:
     try:
         streamer.start()
     except Exception:
+        streamer.stop()
         telemetry.close()
         recorder.close()
         raise
