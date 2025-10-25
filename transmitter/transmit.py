@@ -11,9 +11,9 @@ configuration surface area.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import logging
+import shlex
 import shutil
 import socket
 import subprocess
@@ -125,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--encoding",
         choices=("jpeg", "png", "h264"),
-        default="jpeg",
+        default="h264",
         help="Image encoding for the uplink payload (h264 streams video over UDP).",
     )
     parser.add_argument("--jpeg-quality", type=int, default=90, help="JPEG quality (0-100) when encoding frames.")
@@ -186,20 +186,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Logging verbosity.",
     )
     return parser
-
-
-def encode_frame(image, encoding: str, jpeg_quality: int) -> bytes:
-    ensure_cv2()
-    if encoding == "jpeg":
-        params = [int(cv2.IMWRITE_JPEG_QUALITY), max(0, min(jpeg_quality, 100))]
-        ext = ".jpg"
-    else:
-        params = [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
-        ext = ".png"
-    ok, encoded = cv2.imencode(ext, image, params)
-    if not ok:
-        raise RuntimeError(f"Failed to encode frame as {encoding}")
-    return encoded.tobytes()
 
 
 def build_libcamera_pipeline(width: int, height: int, fps: float) -> str:
@@ -410,11 +396,9 @@ class NetworkClient:
 
 
 class LocalRecorder:
-    """Persist telemetry and video locally for post-flight analysis."""
+    """Persist telemetry locally and keep track of the recorded video artifact."""
 
-    def __init__(self, root: Path, session_slug: str, resolution: tuple[int, int], fps: float, encoding: str) -> None:
-        ensure_cv2()
-
+    def __init__(self, root: Path, session_slug: str, video_filename: str = "video.mp4") -> None:
         root = root.expanduser()
         root.mkdir(parents=True, exist_ok=True)
 
@@ -425,40 +409,146 @@ class LocalRecorder:
             session_dir = root / f"{session_slug}_{suffix}"
         session_dir.mkdir(parents=True, exist_ok=True)
 
-        self._telemetry_file = (session_dir / "telemetry.jsonl").open("w", encoding="utf-8")
-
-        video_path = session_dir / "video.mp4"
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        self._video_writer = cv2.VideoWriter(str(video_path), fourcc, fps, resolution)
-        if not self._video_writer.isOpened():
-            raise RuntimeError("Failed to open local video writer")
-
         self.session_dir = session_dir
-        self.video_path = video_path
+        self.video_path = session_dir / video_filename
         self.telemetry_path = session_dir / "telemetry.jsonl"
-        self.encoding = encoding
-        self._frames = 0
+        self._telemetry_file = self.telemetry_path.open("w", encoding="utf-8")
+        self._samples = 0
+        self._closed = False
 
-    def record(self, frame_image, telemetry_entry: Dict[str, Any]) -> None:
+    def record(self, telemetry_entry: Dict[str, Any]) -> None:
+        if self._closed:
+            raise RuntimeError("Recorder already closed")
         self._telemetry_file.write(json.dumps(telemetry_entry) + "\n")
         self._telemetry_file.flush()
-        self._video_writer.write(frame_image)
-        self._frames += 1
+        self._samples += 1
+
+    def close(self) -> None:
+        if not self._closed:
+            self._telemetry_file.flush()
+            self._telemetry_file.close()
+            self._closed = True
 
     def finalize(self) -> Dict[str, Any]:
         metadata = {
-            "frames": self._frames,
-            "encoding": self.encoding,
+            "samples": self._samples,
             "video_path": self.video_path.name,
             "telemetry_path": self.telemetry_path.name,
             "session_dir": str(self.session_dir),
         }
-        self._telemetry_file.flush()
-        self._telemetry_file.close()
-        self._video_writer.release()
+        self.close()
         (self.session_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
         return metadata
 
+
+class VideoStreamer:
+    """Mirror scripts/run_rpicam_stream.sh while also archiving H264 locally."""
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        fps: float,
+        output_path: Path,
+        *,
+        network_sink: Optional[Tuple[str, int]] = None,
+    ) -> None:
+        self._width = width
+        self._height = height
+        self._fps = fps if fps > 0 else 30.0
+        self._output_path = output_path
+        self._network_sink = network_sink
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._stderr_tail: deque[str] = deque(maxlen=50)
+
+    def start(self) -> None:
+        cleanup_rpicam_processes()
+
+        rpicam_path = shutil.which("rpicam-vid") or "/usr/bin/rpicam-vid"
+        ffmpeg_path = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        if not Path(str(rpicam_path)).exists():
+            raise FileNotFoundError("rpicam-vid not found; install libcamera-apps")
+        if not Path(str(ffmpeg_path)).exists():
+            raise FileNotFoundError("ffmpeg not found; install ffmpeg package")
+
+        self._output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        fps_rounded = max(1, int(round(self._fps)))
+        base_cmd = (
+            f"stdbuf -oL -eL {rpicam_path} -n -t 0 "
+            f"--width {self._width} --height {self._height} --framerate {fps_rounded} "
+            "--codec h264 --inline --intra 5 --profile baseline --denoise cdn_off -o - "
+        )
+
+        local_sink = (
+            f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
+            "-thread_queue_size 2048 -f h264 -i - -c copy "
+            f"-movflags +faststart {shlex.quote(str(self._output_path))}"
+        )
+
+        if self._network_sink:
+            host, port = self._network_sink
+            network_sink = (
+                f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re -fflags nobuffer -flags low_delay "
+                "-thread_queue_size 2048 -f h264 -i - -c copy -f mpegts "
+                f"\"udp://{host}:{port}?pkt_size=1316&reuse=1\""
+            )
+            pipeline = f"{base_cmd}| tee >({network_sink}) >({local_sink}) > /dev/null"
+        else:
+            pipeline = f"{base_cmd}| {local_sink}"
+
+        LOGGER.info("Starting H264 pipeline: %s", pipeline)
+        self._proc = subprocess.Popen(
+            ["/bin/bash", "-lc", pipeline],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+
+        if self._proc.stderr is not None:
+            self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+            self._stderr_thread.start()
+
+        time.sleep(0.2)
+        if self._proc.poll() is not None:
+            raise RuntimeError(self._format_exit_message("video pipeline exited immediately"))
+
+    def ensure_running(self) -> None:
+        if self._proc is None:
+            raise RuntimeError("Video pipeline not started")
+        if self._proc.poll() is not None:
+            raise RuntimeError(self._format_exit_message("video pipeline stopped unexpectedly"))
+
+    def stop(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+        finally:
+            self._proc = None
+
+    def _drain_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        stream = self._proc.stderr
+        try:
+            for raw_line in iter(stream.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                self._stderr_tail.append(line)
+                LOGGER.info("[video] %s", line)
+        finally:
+            stream.close()
+
+    def _format_exit_message(self, prefix: str) -> str:
+        tail = " | ".join(self._stderr_tail) if self._stderr_tail else "no stderr output"
+        return f"{prefix}: {tail}"
 
 class RpiCameraStream:
     """Capture frames using rpicam-vid piped through ffmpeg when OpenCV cannot access V4L2."""
@@ -707,53 +797,32 @@ def start_camera_stream(
 
 
 def run(args: argparse.Namespace) -> None:
-    ensure_cv2()
+    if args.encoding != "h264":
+        raise RuntimeError("Only --encoding h264 is supported; this matches scripts/run_rpicam_stream.sh behaviour.")
 
     session_id = args.session_id or uuid.uuid4().hex
     session_slug = session_id[:8] + "_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
 
     width, height = args.width, args.height
     fps = args.fps if args.fps > 0 else 30.0
-    frame_period = 1.0 / fps if fps > 0 else 0.0
+    sample_interval = max(0.05, min(0.1, 1.0 / max(fps, 1.0)))
     video_host = args.video_host or args.target_host
-    h264_sink: Optional[Tuple[str, int]] = None
-    if args.encoding == "h264":
-        if args.no_stream:
-            LOGGER.info("H264 video streaming disabled (--no-stream supplied).")
-        elif args.protocol != "udp":
-            LOGGER.warning(
-                "H264 video streaming currently supports UDP only; disabling network video (protocol=%s).",
-                args.protocol,
-            )
-        else:
-            h264_sink = (video_host, args.video_port)
-    min_jpeg_quality = max(5, min(args.min_jpeg_quality, args.jpeg_quality))
-    network_downscale_width = max(0, args.network_downscale_width) if args.encoding != "h264" else 0
 
     telemetry = TelemetrySampler(args.msp_port, args.msp_baud, args.msp_timeout)
+    recorder = LocalRecorder(args.output_dir, session_slug)
+
+    udp_sink: Optional[Tuple[str, int]] = None
+    if not args.no_stream:
+        if args.protocol != "udp":
+            raise RuntimeError("H264 streaming currently supports UDP only.")
+        udp_sink = (video_host, args.video_port)
+
+    streamer = VideoStreamer(width, height, fps, recorder.video_path, network_sink=udp_sink)
     try:
-        camera, camera_meta = start_camera_stream(args.camera, width, height, fps, h264_sink=h264_sink)
+        streamer.start()
     except Exception:
         telemetry.close()
-        raise
-
-    if h264_sink and camera_meta.get("mode") != "rpicam_ffmpeg":
-        LOGGER.warning(
-            "H264 network streaming requested but camera backend '%s' does not support the rpicam pipeline. "
-            "Disabling H264 network stream.",
-            camera_meta.get("mode"),
-        )
-        h264_sink = None
-
-    start_monotonic = time.monotonic()
-    start_wall = time.time()
-    clock_offset = start_wall - start_monotonic
-
-    try:
-        recorder = LocalRecorder(args.output_dir, session_slug, (width, height), fps, args.encoding)
-    except Exception:
-        camera.stop()
-        telemetry.close()
+        recorder.close()
         raise
 
     metadata = {
@@ -761,27 +830,30 @@ def run(args: argparse.Namespace) -> None:
         "created": datetime.now(timezone.utc).isoformat(),
         "resolution": {"width": width, "height": height},
         "fps": fps,
-        "encoding": args.encoding,
+        "encoding": "h264",
         "msp_port": args.msp_port,
         "protocol": None if args.no_stream else args.protocol,
         "target_host": None if args.no_stream else args.target_host,
         "target_port": None if args.no_stream else args.target_port,
         "session_dir": str(recorder.session_dir),
-    }
-    metadata["camera"] = camera_meta
-    metadata["video_stream"] = {
-        "enabled": bool(h264_sink),
-        "host": video_host if h264_sink else None,
-        "port": args.video_port if h264_sink else None,
-        "protocol": "udp" if h264_sink else None,
-        "encoding": "h264" if h264_sink else None,
-    }
-    metadata["telemetry_stream"] = {
-        "enabled": not args.no_stream,
-        "host": None if args.no_stream else args.target_host,
-        "port": None if args.no_stream else args.target_port,
-        "protocol": None if args.no_stream else args.protocol,
-        "payload_encoding": "json_h264" if args.encoding == "h264" else args.encoding,
+        "artifacts": {
+            "video": recorder.video_path.name,
+            "telemetry": recorder.telemetry_path.name,
+        },
+        "video_stream": {
+            "enabled": udp_sink is not None,
+            "host": video_host if udp_sink else None,
+            "port": args.video_port if udp_sink else None,
+            "protocol": "udp" if udp_sink else None,
+            "encoding": "h264",
+        },
+        "telemetry_stream": {
+            "enabled": not args.no_stream,
+            "host": None if args.no_stream else args.target_host,
+            "port": None if args.no_stream else args.target_port,
+            "protocol": None if args.no_stream else args.protocol,
+            "payload_encoding": "json",
+        },
     }
 
     network_client: Optional[NetworkClient] = None
@@ -797,154 +869,46 @@ def run(args: argparse.Namespace) -> None:
                 }
             )
         except Exception as exc:
-            LOGGER.error("Failed to initialise uplink: %s", exc)
+            LOGGER.error("Failed to initialise telemetry uplink: %s", exc)
             network_client = None
 
     LOGGER.info("Transmitter running. Session %s stored at %s", session_id, recorder.session_dir)
 
-    last_status_log = time.monotonic()
-    frame_index = 0
-    previous_timestamp: Optional[float] = None
-    current_network_quality = args.jpeg_quality
-    current_network_resize: Optional[Tuple[int, int]] = None
+    start_monotonic = time.monotonic()
+    last_status_log = start_monotonic
+    next_sample = start_monotonic
 
     try:
         while True:
-            if args.max_duration > 0 and (time.monotonic() - start_monotonic) >= args.max_duration:
+            now = time.monotonic()
+            if args.max_duration > 0 and (now - start_monotonic) >= args.max_duration:
                 LOGGER.info("Max duration reached, stopping transmission.")
                 break
 
-            frame = camera.read()
-            if frame is None:
-                LOGGER.warning("Camera returned no frame; retrying.")
-                time.sleep(0.1)
+            streamer.ensure_running()
+
+            if now < next_sample:
+                time.sleep(min(0.05, next_sample - now))
                 continue
+            next_sample += sample_interval
 
             telemetry_sample = telemetry.capture()
-            frame_timestamp = frame.timestamp
-            frame_unix = frame_timestamp + clock_offset
-            frame_dt = frame_timestamp - previous_timestamp if previous_timestamp is not None else None
-
-            telemetry_entry = {
-                "frame_index": frame_index,
-                "frame_monotonic": frame_timestamp,
-                "frame_unix": frame_unix,
-                "frame_dt": frame_dt,
+            payload = {
+                "type": "telemetry",
+                "session_id": session_id,
+                "timestamp": telemetry_sample.get("timestamp", time.time()),
+                "monotonic_timestamp": telemetry_sample.get("monotonic_timestamp", time.monotonic()),
+                "sent_timestamp": time.time(),
                 "telemetry": telemetry_sample,
             }
-
-            recorder.record(frame.image, telemetry_entry)
+            recorder.record(payload)
 
             if network_client is not None:
-                if args.encoding == "h264":
-                    payload = {
-                        "type": "frame",
-                        "session_id": session_id,
-                        "frame_index": frame_index,
-                        "frame_timestamp": frame_timestamp,
-                        "frame_timestamp_unix": frame_unix,
-                        "frame_dt": frame_dt,
-                        "sent_timestamp": time.time(),
-                        "telemetry": telemetry_sample,
-                        "encoding": args.encoding,
-                        "video_stream": {
-                            "host": video_host if h264_sink else None,
-                            "port": args.video_port if h264_sink else None,
-                            "protocol": "udp" if h264_sink else None,
-                        },
-                    }
-                    try:
-                        network_client.send(payload)
-                    except Exception as exc:
-                        LOGGER.error("Failed to send telemetry frame %d: %s", frame_index, exc)
-                else:
-                    network_image = frame.image
-                    if current_network_resize is not None:
-                        network_image = cv2.resize(
-                            frame.image,
-                            current_network_resize,
-                            interpolation=cv2.INTER_AREA,
-                        )
+                try:
+                    network_client.send(payload)
+                except Exception as exc:
+                    LOGGER.error("Failed to send telemetry sample: %s", exc)
 
-                    attempt_quality = current_network_quality
-                    while True:
-                        encoded_frame = encode_frame(network_image, args.encoding, attempt_quality)
-                        image_base64 = base64.b64encode(encoded_frame).decode("ascii")
-                        payload = {
-                            "type": "frame",
-                            "session_id": session_id,
-                            "frame_index": frame_index,
-                            "frame_timestamp": frame_timestamp,
-                            "frame_timestamp_unix": frame_unix,
-                            "frame_dt": frame_dt,
-                            "sent_timestamp": time.time(),
-                            "telemetry": telemetry_sample,
-                            "encoding": args.encoding,
-                            "image_base64": image_base64,
-                            "network": {
-                                "quality": attempt_quality if args.encoding == "jpeg" else None,
-                                "resolution": {
-                                    "width": network_image.shape[1],
-                                    "height": network_image.shape[0],
-                                },
-                            },
-                        }
-
-                        try:
-                            network_client.send(payload)
-                            if attempt_quality != current_network_quality:
-                                LOGGER.info(
-                                    "Adjusted network JPEG quality to %d (previous %d)",
-                                    attempt_quality,
-                                    current_network_quality,
-                                )
-                                current_network_quality = attempt_quality
-                            break
-                        except RuntimeError as exc:
-                            message = str(exc).lower()
-                            if args.protocol == "udp" and "payload too large" in message:
-                                if args.encoding == "jpeg" and attempt_quality > min_jpeg_quality:
-                                    next_quality = max(min_jpeg_quality, attempt_quality - 10)
-                                    if next_quality != attempt_quality:
-                                        LOGGER.warning(
-                                            "Frame %d UDP payload too large (%d bytes); reducing JPEG quality %d -> %d",
-                                            frame_index,
-                                            len(encoded_frame),
-                                            attempt_quality,
-                                            next_quality,
-                                        )
-                                        attempt_quality = next_quality
-                                        continue
-                                if (
-                                    network_downscale_width > 0
-                                    and current_network_resize is None
-                                    and frame.image.shape[1] > network_downscale_width
-                                ):
-                                    new_w = network_downscale_width
-                                    new_h = max(1, int(frame.image.shape[0] * new_w / frame.image.shape[1]))
-                                    current_network_resize = (new_w, new_h)
-                                    network_image = cv2.resize(
-                                        frame.image,
-                                        current_network_resize,
-                                        interpolation=cv2.INTER_AREA,
-                                    )
-                                    attempt_quality = args.jpeg_quality
-                                    LOGGER.warning(
-                                        "Downscaling network stream to %dx%d to stay within UDP payload limits",
-                                        new_w,
-                                        new_h,
-                                    )
-                                    continue
-                            LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
-                            break
-                        except Exception as exc:
-                            LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
-                            break
-
-            frame_index += 1
-            previous_timestamp = frame_timestamp
-
-            now = time.monotonic()
             if args.status_interval > 0 and (now - last_status_log) >= args.status_interval:
                 status = telemetry_sample.get("status")
                 altitude_value = telemetry_sample.get("altitude_m")
@@ -960,8 +924,7 @@ def run(args: argparse.Namespace) -> None:
                         return float("nan")
 
                 LOGGER.info(
-                    "frames=%d status=%s age=%.3fs alt=%.2fm hagl=%.2fm climb=%.2fm/s roll=%.1f° pitch=%.1f° yaw=%.1f°",
-                    frame_index,
+                    "status=%s age=%.3fs alt=%.2fm hagl=%.2fm climb=%.2fm/s roll=%.1f° pitch=%.1f° yaw=%.1f°",
                     status,
                     _float_or_nan(sample_age),
                     _float_or_nan(altitude_value),
@@ -973,12 +936,6 @@ def run(args: argparse.Namespace) -> None:
                 )
                 last_status_log = now
 
-            if frame_period > 0:
-                elapsed = time.monotonic() - frame_timestamp
-                sleep_for = frame_period - elapsed
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
-
     except KeyboardInterrupt:
         LOGGER.info("Transmission interrupted by user.")
     finally:
@@ -986,11 +943,15 @@ def run(args: argparse.Namespace) -> None:
             telemetry.close()
         except Exception:
             pass
-        camera.stop()
+        streamer.stop()
         if network_client is not None:
             network_client.close()
         metadata.update(recorder.finalize())
-        LOGGER.info("Session complete. Stored %d frames at %s", metadata["frames"], metadata["session_dir"])
+        LOGGER.info(
+            "Session complete. Stored %d telemetry samples at %s",
+            metadata["samples"],
+            metadata["session_dir"],
+        )
 
 
 def main(argv: Optional[list[str]] = None) -> int:
