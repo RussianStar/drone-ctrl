@@ -43,7 +43,6 @@
           - "--index-url"
           - "https://www.piwheels.org/simple"
           - "--only-binary=:all:"
-          - "--no-build"
           - "--requirement"
           - "{{ requirements_file }}"
       args:
