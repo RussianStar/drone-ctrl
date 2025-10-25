@@ -1,29 +1,18 @@
----
-- name: Provision onboard-cpu service
+- name: Deploy transmitter
   hosts: localhost
   become: true
   gather_facts: false
 
+  vars:
+    repo_root: /opt/onboard-cpu
+    venv_path: "{{ repo_root }}/.venv"
+    python_bin: "{{ venv_path }}/bin/python"
+    requirements_file: "{{ repo_root }}/transmitter/requirements.txt"
+    entrypoint_script: "{{ repo_root }}/scripts/entrypoint.sh"
+    run_script: "{{ repo_root }}/scripts/run_transmitter.sh"
+    target_host: 192.168.178.141
+
   tasks:
-    - name: Resolve deployment paths
-      ansible.builtin.set_fact:
-        repo_path_default: "/srv/onboard-cpu.git"
-        work_tree_default: "/opt/onboard-cpu"
-        pip_index_default: "https://www.piwheels.org/simple"
-        pip_extra_index_default: "https://pypi.org/simple"
-        repo_path_resolved: "{{ repo_path | default(repo_path_default) }}"
-        work_tree_resolved: "{{ work_tree | default(work_tree_default) }}"
-
-    - name: Resolve runtime configuration
-      ansible.builtin.set_fact:
-        venv_path_resolved: "{{ venv_path | default(work_tree_resolved + '/.venv') }}"
-        pip_index_url_resolved: "{{ pip_index_url | default(pip_index_default) }}"
-        pip_extra_index_url_resolved: "{{ pip_extra_index_url | default(pip_extra_index_default) }}"
-        entrypoint_command_resolved: "{{ entrypoint_command | default(work_tree_resolved + '/scripts/entrypoint.sh') }}"
-        entrypoint_target_resolved: "{{ entrypoint_target | default(work_tree_resolved + '/scripts/run_transmitter.sh') }}"
-        entrypoint_args_list: "{{ entrypoint_args | default([]) }}"
-        run_entrypoint_resolved: "{{ run_entrypoint | default(true) }}"
-
     - name: Ensure uv is installed
       ansible.builtin.shell: |
         set -e
@@ -38,60 +27,41 @@
         argv:
           - uv
           - venv
-          - "{{ venv_path_resolved }}"
+          - "{{ venv_path }}"
       args:
-        creates: "{{ venv_path_resolved }}/bin/python"
-        chdir: "{{ work_tree_resolved }}"
+        creates: "{{ python_bin }}"
+        chdir: "{{ repo_root }}"
 
-    - name: Install Python dependencies (wheel only)
-      ansible.builtin.shell: |
-        set -e
-        uv pip install \
-          --python "{{ venv_path_resolved }}/bin/python" \
-          --index-url "{{ pip_index_url_resolved }}" \
-          --extra-index-url "{{ pip_extra_index_url_resolved }}" \
-          --only-binary=:all: \
-          --index-strategy unsafe-best-match \
-          numpy==1.26.4 opencv-python pyserial
+    - name: Install transmitter dependencies from piwheels (binary only)
+      ansible.builtin.command:
+        argv:
+          - uv
+          - pip
+          - install
+          - "--python"
+          - "{{ python_bin }}"
+          - "--index-url"
+          - "https://www.piwheels.org/simple"
+          - "--only-binary=:all:"
+          - "--no-build"
+          - "--requirement"
+          - "{{ requirements_file }}"
       args:
-        executable: /bin/bash
-        chdir: "{{ work_tree_resolved }}"
+        chdir: "{{ repo_root }}"
 
-    - name: Ensure capture directory exists
+    - name: Ensure transmitter scripts are executable
       ansible.builtin.file:
-        path: /home/serveradmin/captures
-        state: directory
-        owner: serveradmin
-        group: serveradmin
-        mode: "0755"
-
-    - name: Ensure entrypoint scripts are executable
-      ansible.builtin.file:
-        path: "{{ work_tree_resolved }}/{{ item }}"
+        path: "{{ item }}"
         mode: "0755"
       loop:
-        - scripts/run_transmitter.sh
-        - scripts/entrypoint.sh
+        - "{{ entrypoint_script }}"
+        - "{{ run_script }}"
 
-    - name: Initialise entrypoint argument string
-      ansible.builtin.set_fact:
-        entrypoint_args_joined: ""
-
-    - name: Build entrypoint argument string
-      ansible.builtin.set_fact:
-        entrypoint_args_joined: "{{ entrypoint_args_list | map('quote') | join(' ') }}"
-      when: run_entrypoint_resolved | bool
-
-    - name: Run entrypoint script
+    - name: Run transmitter entrypoint
       ansible.builtin.shell: |
         set -e
-        source "{{ venv_path_resolved }}/bin/activate"
-        export ENTRYPOINT_TARGET="{{ entrypoint_target_resolved }}"
-        {{ entrypoint_command_resolved }}{% if entrypoint_args_joined %} {{ entrypoint_args_joined }}{% endif %}
+        source "{{ venv_path }}/bin/activate"
+        "{{ entrypoint_script }}" --target-host "{{ target_host }}"
       args:
         executable: /bin/bash
-        chdir: "{{ work_tree_resolved }}"
-      register: entrypoint_run
-      when: run_entrypoint_resolved | bool
-      changed_when: entrypoint_run.rc == 0
-      failed_when: entrypoint_run.rc != 0
+        chdir: "{{ repo_root }}"
