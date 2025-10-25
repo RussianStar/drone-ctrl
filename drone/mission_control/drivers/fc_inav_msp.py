@@ -24,6 +24,7 @@ LOGGER = logging.getLogger(__name__)
 # Protocol constants
 
 MSP_API_VERSION = 1
+MSP_RANGEFINDER = 58
 MSP_STATUS = 101
 MSP_RAW_IMU = 102
 MSP_ATTITUDE = 108
@@ -383,6 +384,27 @@ class MspClient:
         if frame is None:
             raise MspError("No response for MSP_RAW_IMU")
         return RawImu.from_payload(frame.payload)
+
+    def get_rangefinder(self) -> Optional[float]:
+        frame = self.request(MSP_RANGEFINDER)
+        if frame is None:
+            raise MspError("No response for MSP_RANGEFINDER")
+        payload = frame.payload
+        if len(payload) >= 3:
+            distance_cm, status = struct.unpack_from("<hB", payload)
+        elif len(payload) >= 2:
+            distance_cm = struct.unpack_from("<h", payload)[0]
+            status = 0
+        else:
+            raise MspError("MSP_RANGEFINDER payload too short")
+
+        if status != 0 and status != 1:
+            # statuses >1 often mean sensor not ready; treat as missing
+            return None
+
+        if distance_cm <= 0:
+            return None
+        return distance_cm / 100.0
 
     def poll_async(self) -> Optional[MspFrame]:
         if self._async_frames:

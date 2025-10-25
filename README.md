@@ -128,6 +128,7 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 - Use `--status-interval` (default 1 s) to keep an eye on live progress messages, and `--no-stream` when you want to capture locally without an uplink.
 - Fine-tune bandwidth with `--jpeg-quality`, `--min-jpeg-quality`, and `--network-downscale-width` (set to 0 to disable resizing); these only affect the network copy, not the on-disk recording.
 - Select `--encoding h264` when you want the network video as H.264: telemetry still arrives via JSON, while the camera pipeline delivers H.264 directly to `--video-host/--video-port`.
+- Telemetry samples now include `height_over_ground_m`, populated from the MSP rangefinder when available (altitude fallback otherwise), so you can track AGL in logs and `telemetry.jsonl`.
 - JPEG remains the default uplink encoding; switch to `--encoding png` if you prefer lossless frames.
 
 ### Deployment Notes

@@ -36,6 +36,7 @@ from drone.mission_control.drivers.fc_inav_msp import (
     Attitude,
     MspClient,
     RawImu,
+    MspError,
     create_serial_client,
 )
 
@@ -213,6 +214,8 @@ class TelemetrySampler:
 
     def __init__(self, port: str, baud: int, timeout: float) -> None:
         self._client: Optional[MspClient] = None
+        self._rangefinder_supported = True
+        self._rangefinder_warned = False
         if not port:
             LOGGER.info("Telemetry disabled (empty MSP port).")
             return
@@ -238,10 +241,11 @@ class TelemetrySampler:
         altitude: Optional[Altitude] = _try(self._client.get_altitude)  # type: ignore[arg-type]
         attitude: Optional[Attitude] = _try(self._client.get_attitude)  # type: ignore[arg-type]
         raw_imu: Optional[RawImu] = _try(self._client.get_raw_imu)  # type: ignore[arg-type]
+        rangefinder_m = self._rangefinder_distance()
 
         telemetry: Dict[str, Any] = {
             "timestamp": timestamp,
-            "status": "ok" if (altitude or attitude or raw_imu) else "no-data",
+            "status": "ok" if (altitude or attitude or raw_imu or rangefinder_m is not None) else "no-data",
         }
 
         if altitude:
@@ -257,7 +261,35 @@ class TelemetrySampler:
             telemetry["gyro_dps"] = raw_imu.gyro_dps(self._GYRO_SCALE)
             telemetry["accel_ms2"] = raw_imu.accel_ms2(self._IMU_SCALE)
 
+        if rangefinder_m is not None:
+            telemetry["height_over_ground_m"] = rangefinder_m
+            telemetry["height_source"] = "rangefinder"
+        elif altitude:
+            telemetry["height_over_ground_m"] = altitude.altitude_m
+            telemetry["height_source"] = "altitude"
+        else:
+            telemetry["height_over_ground_m"] = None
+            telemetry["height_source"] = "unknown"
+
         return telemetry
+
+    def _rangefinder_distance(self) -> Optional[float]:
+        if self._client is None or not self._rangefinder_supported:
+            return None
+        try:
+            distance = self._client.get_rangefinder()
+        except MspError as exc:
+            if not self._rangefinder_warned:
+                LOGGER.debug("Rangefinder MSP unsupported: %s", exc)
+                self._rangefinder_warned = True
+            self._rangefinder_supported = False
+            return None
+        except Exception as exc:
+            if not self._rangefinder_warned:
+                LOGGER.debug("Rangefinder read failed: %s", exc)
+                self._rangefinder_warned = True
+            return None
+        return distance
 
     def close(self) -> None:
         if self._client is not None:
@@ -343,8 +375,6 @@ class LocalRecorder:
         session_dir.mkdir(parents=True, exist_ok=True)
 
         self._telemetry_file = (session_dir / "telemetry.jsonl").open("w", encoding="utf-8")
-        self._telemetry_file.write("# Telemetry captured by transmitter\n")
-        self._telemetry_file.flush()
 
         video_path = session_dir / "video.mp4"
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -867,6 +897,7 @@ def run(args: argparse.Namespace) -> None:
             if args.status_interval > 0 and (now - last_status_log) >= args.status_interval:
                 status = telemetry_sample.get("status")
                 altitude_value = telemetry_sample.get("altitude_m")
+                height_agl = telemetry_sample.get("height_over_ground_m")
                 climb_rate = telemetry_sample.get("vertical_speed_ms")
                 attitude = telemetry_sample.get("attitude_deg") or {}
 
@@ -877,10 +908,11 @@ def run(args: argparse.Namespace) -> None:
                         return float("nan")
 
                 LOGGER.info(
-                    "frames=%d status=%s alt=%.2fm climb=%.2fm/s roll=%.1f° pitch=%.1f° yaw=%.1f°",
+                    "frames=%d status=%s alt=%.2fm hagl=%.2fm climb=%.2fm/s roll=%.1f° pitch=%.1f° yaw=%.1f°",
                     frame_index,
                     status,
                     _float_or_nan(altitude_value),
+                    _float_or_nan(height_agl),
                     _float_or_nan(climb_rate),
                     _float_or_nan(attitude.get("roll")),
                     _float_or_nan(attitude.get("pitch")),
