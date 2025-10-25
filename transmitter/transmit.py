@@ -212,17 +212,23 @@ def build_libcamera_pipeline(width: int, height: int, fps: float) -> str:
 
 
 class TelemetrySampler:
-    """Collects MSP telemetry and keeps conversion logic in one place."""
+    """Collect MSP telemetry in a background poller."""
 
     _GYRO_SCALE = 16.4  # LSB per deg/s
     _IMU_SCALE = 512.0  # LSB per g
 
     def __init__(self, port: str, baud: int, timeout: float) -> None:
         self._client: Optional[MspClient] = None
+        self._timeout = timeout
         self._rangefinder_supported = True
         self._rangefinder_warned = False
+        self._poll_interval = 0.01  # 10 ms
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
         self._last_sample: Optional[Dict[str, Any]] = None
         self._last_sample_time: float = 0.0
+        self._poll_thread: Optional[threading.Thread] = None
+
         if not port:
             LOGGER.info("Telemetry disabled (empty MSP port).")
             return
@@ -232,11 +238,58 @@ class TelemetrySampler:
             LOGGER.info("MSP connection established.")
         except Exception as exc:
             LOGGER.warning("MSP connection failed (%s): %s", port, exc)
+            self._client = None
+            return
+
+        self._poll_thread = threading.Thread(target=self._poll_loop, name="msp-poll", daemon=True)
+        self._poll_thread.start()
 
     def capture(self) -> Dict[str, Any]:
-        timestamp = time.time()
+        now = time.time()
         if self._client is None:
-            return {"timestamp": timestamp, "status": "unavailable"}
+            return {"timestamp": now, "status": "unavailable"}
+
+        with self._lock:
+            sample = dict(self._last_sample) if self._last_sample is not None else None
+            sample_time = self._last_sample_time
+
+        if sample is None:
+            return {"timestamp": now, "status": "initialising"}
+
+        sample["captured_at"] = now
+        sample["sample_age"] = now - sample_time
+        return sample
+
+    def _poll_loop(self) -> None:
+        assert self._client is not None
+        LOGGER.info("Starting MSP poller at %.0f Hz", 1.0 / self._poll_interval)
+        while not self._stop_event.is_set():
+            start = time.monotonic()
+            try:
+                sample = self._read_once()
+            except Exception as exc:  # pragma: no cover
+                LOGGER.debug("MSP poll loop error: %s", exc)
+                sample = {
+                    "timestamp": time.time(),
+                    "monotonic_timestamp": time.monotonic(),
+                    "status": "error",
+                    "error": str(exc),
+                }
+
+            with self._lock:
+                self._last_sample = sample
+                self._last_sample_time = sample.get("monotonic_timestamp", time.monotonic())
+
+            elapsed = time.monotonic() - start
+            remaining = self._poll_interval - elapsed
+            if remaining > 0:
+                self._stop_event.wait(remaining)
+
+    def _read_once(self) -> Dict[str, Any]:
+        assert self._client is not None
+
+        timestamp = time.time()
+        monotonic_ts = time.monotonic()
 
         def _try(callable_obj):
             try:
@@ -252,6 +305,7 @@ class TelemetrySampler:
 
         telemetry: Dict[str, Any] = {
             "timestamp": timestamp,
+            "monotonic_timestamp": monotonic_ts,
             "status": "ok" if (altitude or attitude or raw_imu or rangefinder_m is not None) else "no-data",
         }
 
@@ -278,15 +332,6 @@ class TelemetrySampler:
             telemetry["height_over_ground_m"] = None
             telemetry["height_source"] = "unknown"
 
-        if telemetry["status"] == "no-data" and self._last_sample is not None:
-            stale = dict(self._last_sample)
-            stale["timestamp"] = timestamp
-            stale["status"] = "stale"
-            stale["stale_for"] = timestamp - self._last_sample_time
-            return stale
-
-        self._last_sample = dict(telemetry)
-        self._last_sample_time = timestamp
         return telemetry
 
     def _rangefinder_distance(self) -> Optional[float]:
@@ -308,6 +353,10 @@ class TelemetrySampler:
         return distance
 
     def close(self) -> None:
+        if self._poll_thread is not None:
+            self._stop_event.set()
+            self._poll_thread.join(timeout=1.0)
+            self._poll_thread = None
         if self._client is not None:
             try:
                 self._client.close()
