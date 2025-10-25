@@ -464,9 +464,11 @@ class VideoStreamer:
         )
 
         ffmpeg_common = (
-            f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re -fflags nobuffer -flags low_delay "
+            f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re "
+            "-fflags +genpts -fflags nobuffer -flags low_delay "
             "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 "
-            "-use_wallclock_as_timestamps 1 -f h264 -i - -map 0:v:0 -c copy"
+            "-muxdelay 0 -muxpreload 0 -avoid_negative_ts make_zero "
+            "-f h264 -i - -map 0:v:0 -vsync passthrough -c copy"
         )
 
         if self._network_sink:
