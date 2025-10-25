@@ -221,6 +221,8 @@ class TelemetrySampler:
         self._client: Optional[MspClient] = None
         self._rangefinder_supported = True
         self._rangefinder_warned = False
+        self._last_sample: Optional[Dict[str, Any]] = None
+        self._last_sample_time: float = 0.0
         if not port:
             LOGGER.info("Telemetry disabled (empty MSP port).")
             return
@@ -276,6 +278,15 @@ class TelemetrySampler:
             telemetry["height_over_ground_m"] = None
             telemetry["height_source"] = "unknown"
 
+        if telemetry["status"] == "no-data" and self._last_sample is not None:
+            stale = dict(self._last_sample)
+            stale["timestamp"] = timestamp
+            stale["status"] = "stale"
+            stale["stale_for"] = timestamp - self._last_sample_time
+            return stale
+
+        self._last_sample = dict(telemetry)
+        self._last_sample_time = timestamp
         return telemetry
 
     def _rangefinder_distance(self) -> Optional[float]:
