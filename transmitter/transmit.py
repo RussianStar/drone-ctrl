@@ -13,8 +13,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -127,7 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         choices=(0, 90, 180, 270),
         default=0,
-        help="Rotate camera output clockwise by the specified angle (degrees).",
+        help="Rotate camera output clockwise by the specified angle (degrees). "
+        "Note: 90/270 require a transpose transform that current libcamera builds may not support.",
     )
     parser.add_argument("--encoding", choices=("h264",), default="h264", help="Video encoding (fixed to h264).")
     parser.add_argument(
@@ -452,6 +455,7 @@ class VideoStreamer:
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._stderr_thread: Optional[threading.Thread] = None
         self._stderr_tail: deque[str] = deque(maxlen=50)
+        self._pgid: Optional[int] = None
 
     def start(self) -> None:
         cleanup_rpicam_processes()
@@ -495,7 +499,12 @@ class VideoStreamer:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            preexec_fn=os.setsid,
         )
+        try:
+            self._pgid = os.getpgid(self._proc.pid)
+        except Exception:
+            self._pgid = None
 
         if self._proc.stderr is not None:
             self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
@@ -516,16 +525,32 @@ class VideoStreamer:
             return
         try:
             if self._proc.poll() is None:
-                self._proc.terminate()
+                if self._pgid is not None:
+                    try:
+                        os.killpg(self._pgid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    self._proc.terminate()
                 try:
                     self._proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
+                    if self._pgid is not None:
+                        try:
+                            os.killpg(self._pgid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                     self._proc.kill()
+                    try:
+                        self._proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
         finally:
             if self._stderr_thread is not None:
                 self._stderr_thread.join(timeout=1.0)
                 self._stderr_thread = None
             self._proc = None
+            self._pgid = None
             cleanup_rpicam_processes()
 
     def _drain_stderr(self) -> None:
@@ -802,6 +827,12 @@ def run(args: argparse.Namespace) -> None:
     fps = args.fps if args.fps > 0 else 30.0
     sample_interval = max(0.05, min(0.1, 1.0 / max(fps, 1.0)))
     video_host = args.video_host or args.target_host
+
+    if args.rotation in (90, 270):
+        raise RuntimeError(
+            "rpicam-vid/libcamera on this platform does not support 90°/270° rotation (transpose). "
+            "Rotate on the ground station instead (e.g. ffmpeg -vf transpose=1) or use 0/180."
+        )
 
     telemetry = TelemetrySampler(args.msp_port, args.msp_baud, args.msp_timeout)
     recorder = LocalRecorder(args.output_dir, session_slug)
