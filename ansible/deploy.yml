@@ -7,10 +7,12 @@
   vars:
     repo_path: "{{ repo_path | default('/srv/onboard-cpu.git') }}"
     work_tree: "{{ work_tree | default('/opt/onboard-cpu') }}"
-    branch: "{{ branch | default('master') }}"
-    uv_version: "{{ uv_version | default('0.9.5') }}"
-    uv_target: "{{ uv_target  | default('armv7-unknown-linux-gnueabihf') }}"
+    venv_path: "{{ venv_path | default(work_tree + '/.venv') }}"
+    requirements_file: "{{ requirements_file | default(work_tree + '/transmitter/requirements.txt') }}"
+    pip_index_url: "{{ pip_index_url | default('https://www.piwheels.org/simple') }}"
+    pip_extra_index_url: "{{ pip_extra_index_url | default('https://pypi.org/simple') }}"
     entrypoint_command: "{{ work_tree }}/scripts/entrypoint.sh"
+    entrypoint_target: "{{ entrypoint_target | default(work_tree + '/scripts/run_transmitter.sh') }}"
     entrypoint_args_list: "{{ entrypoint_args | default([]) }}"
     run_entrypoint: "{{ run_entrypoint | default(true) }}"
 
@@ -22,28 +24,43 @@
           - curl
         state: present
 
-    - name: Checkout work tree from local bare repo
-      ansible.builtin.git:
-        repo: "file://{{ repo_path }}"
-        version: "{{ branch }}"
-        dest: "{{ work_tree }}"
-        force: true
-        update: true
-
-    - name: Check current uv version (if installed)
-      ansible.builtin.command: uv --version
-      register: uv_ver
-      failed_when: false
-      changed_when: false
-
-    - name: Install/upgrade uv to requested version and target
+    - name: Ensure uv is installed
       ansible.builtin.shell: |
         set -e
-        curl -LsSf https://astral.sh/uv/install.sh | \
-          UV_INSTALL_DIR=/usr/local/bin sh -s -- --yes --target "{{ uv_target }}" --version "{{ uv_version }}"
+        if ! command -v uv >/dev/null 2>&1; then
+          curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh -s --
+        fi
       args:
         executable: /bin/sh
-      when: uv_ver.rc != 0 or (uv_version not in uv_ver.stdout | default(''))
+
+    - name: Ensure virtual environment exists
+      ansible.builtin.command:
+        argv:
+          - uv
+          - venv
+          - "{{ venv_path }}"
+      args:
+        creates: "{{ venv_path }}/bin/python"
+        chdir: "{{ work_tree }}"
+
+    - name: Build uv pip install arguments
+      ansible.builtin.set_fact:
+        uv_pip_args: >-
+          {{ [
+                'uv', 'pip', 'install',
+                '--python', venv_path + '/bin/python',
+                '--no-build',
+                '--index-url', pip_index_url,
+                '-r', requirements_file
+             ] +
+             (pip_extra_index_url | ternary(['--extra-index-url', pip_extra_index_url], []))
+          }}
+
+    - name: Install Python dependencies with uv (wheel-only)
+      ansible.builtin.command:
+        argv: "{{ uv_pip_args }}"
+      args:
+        chdir: "{{ work_tree }}"
 
     - name: Ensure capture directory exists
       ansible.builtin.file:
@@ -67,9 +84,12 @@
       when: run_entrypoint | bool
 
     - name: Run entrypoint (installs dependencies & starts service)
-      ansible.builtin.command: "{{ entrypoint_argv }}"
+      ansible.builtin.command:
+        argv: "{{ entrypoint_argv }}"
       args:
         chdir: "{{ work_tree }}"
+      environment:
+        ENTRYPOINT_TARGET: "{{ entrypoint_target }}"
       register: entrypoint_run
       when: run_entrypoint | bool
       changed_when: entrypoint_run.rc == 0

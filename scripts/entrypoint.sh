@@ -4,10 +4,11 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEFAULT_CMD=("${REPO_ROOT}/scripts/run_transmitter.sh")
+DEFAULT_TARGET="${REPO_ROOT}/scripts/run_transmitter.sh"
+TARGET="${ENTRYPOINT_TARGET:-${DEFAULT_TARGET}}"
 
 if [[ $# -gt 0 ]]; then
-  exec "$@"
+  exec "$TARGET" "$@"
+else
+  exec "$TARGET"
 fi
-
-exec "${DEFAULT_CMD[@]}"
