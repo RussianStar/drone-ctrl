@@ -10,6 +10,8 @@
     requirements_file: "{{ repo_root }}/transmitter/requirements.txt"
     entrypoint_script: "{{ repo_root }}/scripts/entrypoint.sh"
     run_script: "{{ repo_root }}/scripts/run_transmitter.sh"
+    logs_script: "{{ repo_root }}/scripts/show_transmitter_logs.sh"
+    rpicam_script: "{{ repo_root }}/scripts/run_rpicam_stream.sh"
     target_host: 192.168.178.141
 
   tasks:
@@ -55,6 +57,8 @@
       loop:
         - "{{ entrypoint_script }}"
         - "{{ run_script }}"
+        - "{{ logs_script }}"
+        - "{{ rpicam_script }}"
 
     - name: Run transmitter entrypoint
       ansible.builtin.shell: |

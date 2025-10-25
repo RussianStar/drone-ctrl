@@ -77,8 +77,9 @@ The repository now exposes an explicit split between the **transmitter** (drone 
        --auto-exposure false --exposure 0.01 --auto-white-balance false --white-balance-temp 5000
    ```
    - Defaults to **local recording only**; each run writes `video.mp4`, `telemetry.jsonl`, and `metadata.json` under `/home/serveradmin/captures/<timestamp>_<session>/`.
+   - When no uplink flags are provided the transmitter targets `192.168.178.141`; override with `--target-host` if the ground station lives elsewhere.
    - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
-   - Pass `--camera-pipeline "libcamerasrc ! video/x-raw,width=640,height=480,framerate=30/1 ! videoconvert ! appsink"` (plus `--camera-backend gstreamer`) if you capture through the libcamera stack instead of V4L2.
+   - A Raspberry Pi friendly default pipeline is injected automatically (`libcamerasrc ! video/x-raw,width=640,height=480,framerate=30/1,format=RGB ! videoconvert ! video/x-raw,format=BGR ! appsink`); supply your own via `--camera-pipeline` if it needs tweaking.
    - Metadata captures the applied camera controls, calibration, and target cadence so the folder can be copied straight into the optical-flow tooling.
 
 2. **(Optional) Stream live to the ground station**
@@ -133,3 +134,22 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
   ```
 - Change the runtime behaviour by editing `scripts/entrypoint.sh` (default: launches `scripts/run_transmitter.sh`) or by passing arguments via `entrypoint_args_list`.
 - The playbook marks both scripts executable and relies on PiWheels with `uv pip install --no-build`, so no native compilation happens on the Pi Zero 2.
+
+### Fast Prototype (rpicam-vid → ffmpeg)
+
+- For a quick video-only stream that mirrors the working systemd service, use:
+  ```bash
+  scripts/run_rpicam_stream.sh [target_ip] [target_port]
+  ```
+  - Defaults: `TARGET_IP=192.168.178.141`, `TARGET_PORT=5000`, `WIDTH=1280`, `HEIGHT=720`, `FPS=30`.
+  - Override parameters via environment variables (same names as the systemd unit) or CLI arguments for the IP/port.
+  - Logs land in `logs/rpicam_stream.log`; combine with `tail -f` for live diagnostics.
+
+### Transmitter Logs
+
+- Use the helper below to stream the most recent transmitter output:
+  ```bash
+  scripts/show_transmitter_logs.sh
+  ```
+  - Requires at least one transmitter launch (the log lives at `logs/transmitter.log`).
+  - Combine with tools like `grep` or `less` if you need to filter historical runs.

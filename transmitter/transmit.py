@@ -68,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--target-host",
         type=str,
-        default="192.168.178.188",
+        default="192.168.178.141",
         help="Ground-station host to connect to.",
     )
     parser.add_argument("--target-port", type=int, default=8765, help="Ground-station TCP port to connect to.")
@@ -544,8 +544,9 @@ def transmit(args: argparse.Namespace) -> None:
         logger.error("Camera failed to start: %s", exc)
         if args.camera_pipeline is None:
             hint_pipeline = (
-                f"libcamerasrc ! video/x-raw,width={width},height={height},framerate={int(args.hz)}/1 ! "
-                "videoconvert ! appsink"
+                "libcamerasrc ! "
+                f"video/x-raw,width={width},height={height},framerate={int(args.hz)}/1,format=RGB ! "
+                "videoconvert ! video/x-raw,format=BGR ! appsink"
             )
             logger.error(
                 "Hint: on Raspberry Pi, try --camera-pipeline \"%s\" --camera-backend gstreamer.",
