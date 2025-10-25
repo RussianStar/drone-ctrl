@@ -463,25 +463,21 @@ class VideoStreamer:
             "--codec h264 --inline --intra 5 --profile baseline --denoise cdn_off -o - "
         )
 
-        ffmpeg_common = (
-            f"stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re "
-            "-fflags +genpts -fflags nobuffer -flags low_delay "
-            "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 "
-            "-muxdelay 0 -muxpreload 0 -avoid_negative_ts make_zero "
-            "-f h264 -i - -map 0:v:0 -vsync passthrough -c copy"
+        ffmpeg_prefix = (
+            f"stdbuf -oL -eL {ffmpeg_path} -re -fflags nobuffer -flags low_delay "
+            "-thread_queue_size 512 -f h264 -i - -c copy -f mpegts "
         )
 
+        local_cmd = f"{ffmpeg_prefix}{shlex.quote(str(self._output_path))}"
+        network_cmd: Optional[str] = None
         if self._network_sink:
             host, port = self._network_sink
-            local_output = f"[f=mpegts]{self._output_path}"
-            network_output = f"[f=mpegts:onfail=ignore]udp://{host}:{port}?pkt_size=1316&reuse=1"
-            tee_outputs = [local_output, network_output]
-            tee_spec = "|".join(tee_outputs)
-            pipeline = f'{base_cmd}| {ffmpeg_common} -f tee "{tee_spec}"'
+            network_cmd = f'{ffmpeg_prefix}"udp://{host}:{port}?pkt_size=1316&reuse=1"'
+
+        if network_cmd is not None:
+            pipeline = f"{base_cmd}| tee >({local_cmd}) >({network_cmd}) > /dev/null"
         else:
-            pipeline = (
-                f"{base_cmd}| {ffmpeg_common} -f mpegts {shlex.quote(str(self._output_path))}"
-            )
+            pipeline = f"{base_cmd}| {local_cmd}"
 
         LOGGER.info("Starting H264 pipeline: %s", pipeline)
         self._proc = subprocess.Popen(
