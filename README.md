@@ -77,10 +77,10 @@ The repository now exposes an explicit split between the **transmitter** (drone 
        --auto-exposure false --exposure 0.01 --auto-white-balance false --white-balance-temp 5000
    ```
    - Defaults to **local recording only**; each run writes `video.mp4`, `telemetry.jsonl`, and `metadata.json` under `/home/serveradmin/captures/<timestamp>_<session>/`.
-   - When no uplink flags are provided the transmitter targets `192.168.178.141`; override with `--target-host` if the ground station lives elsewhere.
-   - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
-   - A Raspberry Pi friendly default pipeline is injected automatically (`libcamerasrc ! video/x-raw,width=640,height=480,framerate=30/1,format=RGB ! videoconvert ! video/x-raw,format=BGR ! appsink`); supply your own via `--camera-pipeline` if it needs tweaking.
-   - Metadata captures the applied camera controls, calibration, and target cadence so the folder can be copied straight into the optical-flow tooling.
+  - Streaming is enabled by default; update the destination with `--target-host/--target-port`, or add `--no-stream` to capture locally without an uplink.
+  - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
+  - OpenCV defaults to camera index `0`; override with `--camera` when you have multiple inputs or a custom device path.
+  - Metadata includes the session id, resolution, frame rate, and local storage path so you can inspect or sync the dataset after a flight.
 
 2. **(Optional) Stream live to the ground station**
    - Start the receiver on the ground (pick protocol to match the uplink):
@@ -90,37 +90,35 @@ The repository now exposes an explicit split between the **transmitter** (drone 
      ```
      - Creates a timestamped directory per connection with `metadata.json`, `telemetry.jsonl`, `video.mp4`, and matching frame assets.
      - Use `--max-sessions N` to stop automatically after serving `N` connections; `--video-codec` selects the muxer. Drop `--protocol udp` to remain on TCP.
-   - Enable uplink on the drone (UDP by default):
+  - Start streaming from the drone (UDP is the default protocol):
      ```bash
-     scripts/run_transmitter.sh --uplink \
-         --target-host <ground-ip> --target-port 8765 --uplink-protocol udp \
-         --camera 0 --resolution 640x480 --hz 30 --encoding jpeg --jpeg-quality 85
+     scripts/run_transmitter.sh \
+         --target-host <ground-ip> --target-port 8765 --protocol udp \
+         --camera 0 --width 640 --height 480 --fps 30 \
+         --encoding jpeg --jpeg-quality 85
      ```
-     - UDP keeps latency low; large frames that exceed a single datagram are skipped (switch to TCP with `--uplink-protocol tcp` if you need lossless PNG uplink).
+     - UDP keeps latency low; large frames that exceed a single datagram are skipped (switch to TCP with `--protocol tcp` if you need lossless PNG uplink).
      - Local recording remains active even while streaming so you can retrieve the original dataset later.
 
 Both scripts rely only on Python's standard library plus `opencv-python`, which is already required for the existing mission-control tooling. The uplink path uses newline-delimited JSON; swapping in a different ground-station service or protocol is straightforward.
 
-### Preparing Optical-Flow Datasets
+### Telemetry and Video Capture
 
-- Supply a JSON file via `--camera-calibration` containing intrinsic/extrinsic parameters so the receiver embeds them directly in `metadata.json`.
-- Use the camera control flags (`--auto-exposure/--exposure/--gain/--auto-white-balance/--white-balance-temp/--saturation`) to lock the sensor before capture and guarantee consistent illumination for flow.
-- Switch to `--encoding png` when you need lossless frames; otherwise keep `--encoding jpeg --jpeg-quality 95-100` for a balance between bandwidth and detail.
-- Each receiver session now records `telemetry.jsonl`, `video.mp4`, `frames/`, and a rich `metadata.json` mirroring the dataset layout expected by the optical-flow tooling, including `target_hz`, capture offsets, calibration, and camera property readbacks.
-- Add `--verbose` when launching the transmitter to log MSP connection attempts, camera properties, and periodic telemetry samples for debugging.
+- The transmitter now focuses solely on MSP collection and camera streaming. Specify the camera source with `--camera`, resolution via `--width/--height`, and frame rate with `--fps`.
+- Local recordings land in `/home/serveradmin/captures/<session>` and include `video.mp4`, `telemetry.jsonl`, and `metadata.json`.
+- Streaming stays compatible with `receiver/receive.py`; the JSON payloads (`hello` + `frame`) are unchanged.
+- Use `--status-interval` (default 5 s) to keep an eye on live progress messages, and `--no-stream` when you want to capture locally without an uplink.
+- JPEG remains the default uplink encoding; switch to `--encoding png` if you prefer lossless frames.
 
 ### Deployment Notes
 
 - Use `scripts/run_transmitter.sh` as the `ExecStart` target in your systemd unit (e.g. `/etc/systemd/system/onboard-cpu.service`). The helper script:
   1. Creates `.venv` with `uv venv` if missing.
-  2. Runs `uv pip install --no-build --index-url https://www.piwheels.org/simple --extra-index-url https://pypi.org/simple ... -r transmitter/requirements.txt` so dependencies stay current while pulling pre-built wheels (avoids compiling on the Pi Zero 2).
+  2. Runs `uv pip install --index-url https://www.piwheels.org/simple --only-binary=:all: -r transmitter/requirements.txt` so dependencies stay current while pulling pre-built wheels (avoids compiling on the Pi Zero 2).
   3. Launches `transmitter/transmit.py` with any CLI arguments you append to the unit.
 - Ensure the host has the `uv` binary preinstalled (e.g. `pipx install uv`) since the launcher relies on it.
 - The script also pre-creates `/home/serveradmin/captures` to keep datasets in a predictable location for retrieval.
-- To locate the correct camera or craft a compatible pipeline:
-  1. Run `libcamera-hello --list-cameras` to enumerate sensors recognised by the Pi stack.
-  2. Dry-run your pipeline with `rpicam-vid -n -t 5000 --width 640 --height 480 --framerate 30 --codec libav --libav-format mpegts -o /dev/null`.
-  3. Translate the working command into a GStreamer pipeline for OpenCV, e.g. `libcamerasrc ! video/x-raw,width=640,height=480,framerate=30/1 ! videoconvert ! appsink`, then feed it to `--camera-pipeline` (plus `--camera-backend gstreamer`).
+- When using a CSI camera, OpenCV typically exposes it as camera index `0`; if you need to confirm, run `libcamera-hello --list-cameras` once and adjust the transmitter's `--camera` argument accordingly.
 
 ### Ansible Automation
 
@@ -130,10 +128,10 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
       -e repo_path=/srv/onboard-cpu.git \
       -e work_tree=/opt/onboard-cpu \
       -e uv_version=0.9.5 \
-      -e entrypoint_args_list="[\"--uplink\",\"--target-host\",\"192.168.178.188\"]"
+      -e entrypoint_args_list="[\"--target-host\",\"192.168.178.188\",\"--protocol\",\"udp\"]"
   ```
 - Change the runtime behaviour by editing `scripts/entrypoint.sh` (default: launches `scripts/run_transmitter.sh`) or by passing arguments via `entrypoint_args_list`.
-- The playbook marks both scripts executable and relies on PiWheels with `uv pip install --no-build`, so no native compilation happens on the Pi Zero 2.
+- The playbook marks both scripts executable and relies on PiWheels with `uv pip install --index-url https://www.piwheels.org/simple`, so no native compilation happens on the Pi Zero 2.
 
 ### Fast Prototype (rpicam-vid → ffmpeg)
 

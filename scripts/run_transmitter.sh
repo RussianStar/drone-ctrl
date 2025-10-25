@@ -9,9 +9,6 @@ LOG_DIR="${ROOT_DIR}/logs"
 LOG_FILE="${LOG_DIR}/transmitter.log"
 
 DEFAULT_TARGET_HOST="${TRANSMITTER_TARGET_HOST:-192.168.178.141}"
-DEFAULT_PIPELINE="${TRANSMITTER_CAMERA_PIPELINE:-libcamerasrc ! video/x-raw,width=640,height=480,framerate=30/1,format=RGB ! videoconvert ! video/x-raw,format=BGR ! appsink}"
-DEFAULT_BACKEND="${TRANSMITTER_CAMERA_BACKEND:-gstreamer}"
-
 has_arg() {
   local key="$1"
   shift
@@ -36,7 +33,6 @@ if command -v uv >/dev/null 2>&1; then
     --python "${PYTHON_BIN}" \
     --index-url "https://www.piwheels.org/simple" \
     --only-binary=:all: \
-    --no-build \
     --requirement "${REQUIREMENTS_FILE}"
 fi
 
@@ -49,14 +45,6 @@ cmd=("${PYTHON_BIN}" "${ROOT_DIR}/transmitter/transmit.py")
 
 if ! has_arg "--target-host" "$@"; then
   cmd+=("--target-host" "${DEFAULT_TARGET_HOST}")
-fi
-
-if ! has_arg "--camera-pipeline" "$@"; then
-  cmd+=("--camera-pipeline" "${DEFAULT_PIPELINE}")
-fi
-
-if ! has_arg "--camera-backend" "$@"; then
-  cmd+=("--camera-backend" "${DEFAULT_BACKEND}")
 fi
 
 cmd+=("$@")
