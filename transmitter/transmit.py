@@ -212,151 +212,135 @@ def build_libcamera_pipeline(width: int, height: int, fps: float) -> str:
 
 
 class TelemetrySampler:
-    """Collect MSP telemetry in a background poller."""
+    """Collect MSP telemetry synchronously using the working MSP probe."""
 
     _GYRO_SCALE = 16.4  # LSB per deg/s
     _IMU_SCALE = 512.0  # LSB per g
 
     def __init__(self, port: str, baud: int, timeout: float) -> None:
         self._client: Optional[MspClient] = None
-        self._timeout = timeout
         self._rangefinder_supported = True
         self._rangefinder_warned = False
-        self._poll_interval = 0.01  # 10 ms
-        self._stop_event = threading.Event()
-        self._lock = threading.Lock()
-        self._last_sample: Optional[Dict[str, Any]] = None
         self._last_sample_time: float = 0.0
-        self._poll_thread: Optional[threading.Thread] = None
 
         if not port:
             LOGGER.info("Telemetry disabled (empty MSP port).")
             return
         try:
+            timeout = max(timeout, 0.1)  # Match behaviour of transmitter/transmit_test.py
             LOGGER.info("Opening MSP connection on %s @ %d baud", port, baud)
             self._client = create_serial_client(port, baud, timeout=timeout)
             LOGGER.info("MSP connection established.")
         except Exception as exc:
             LOGGER.warning("MSP connection failed (%s): %s", port, exc)
             self._client = None
-            return
-
-        self._poll_thread = threading.Thread(target=self._poll_loop, name="msp-poll", daemon=True)
-        self._poll_thread.start()
 
     def capture(self) -> Dict[str, Any]:
         now = time.time()
+        monotonic_now = time.monotonic()
+
         if self._client is None:
-            return {"timestamp": now, "status": "unavailable"}
+            return {
+                "timestamp": now,
+                "monotonic_timestamp": monotonic_now,
+                "status": "unavailable",
+                "captured_at": now,
+                "sample_age": 0.0,
+            }
 
-        with self._lock:
-            sample = dict(self._last_sample) if self._last_sample is not None else None
-            sample_time = self._last_sample_time
-
-        if sample is None:
-            return {"timestamp": now, "status": "initialising"}
-
-        sample["captured_at"] = now
-        sample["sample_age"] = now - sample_time
-        return sample
-
-    def _poll_loop(self) -> None:
-        assert self._client is not None
-        LOGGER.info("Starting MSP poller at %.0f Hz", 1.0 / self._poll_interval)
-        while not self._stop_event.is_set():
-            start = time.monotonic()
-            try:
-                sample = self._read_once()
-            except Exception as exc:  # pragma: no cover
-                LOGGER.debug("MSP poll loop error: %s", exc)
-                sample = {
-                    "timestamp": time.time(),
-                    "monotonic_timestamp": time.monotonic(),
-                    "status": "error",
-                    "error": str(exc),
-                }
-
-            with self._lock:
-                self._last_sample = sample
-                self._last_sample_time = sample.get("timestamp", time.time())
-
-            elapsed = time.monotonic() - start
-            remaining = self._poll_interval - elapsed
-            if remaining > 0:
-                self._stop_event.wait(remaining)
-
-    def _read_once(self) -> Dict[str, Any]:
-        assert self._client is not None
-
-        timestamp = time.time()
-        monotonic_ts = time.monotonic()
-
-        def _try(callable_obj):
-            try:
-                return callable_obj()
-            except Exception as exc:
-                LOGGER.debug("MSP read failed: %s", exc)
-                return None
-
-        altitude: Optional[Altitude] = _try(self._client.get_altitude)  # type: ignore[arg-type]
-        attitude: Optional[Attitude] = _try(self._client.get_attitude)  # type: ignore[arg-type]
-        raw_imu: Optional[RawImu] = _try(self._client.get_raw_imu)  # type: ignore[arg-type]
-        rangefinder_m = self._rangefinder_distance()
-
-        telemetry: Dict[str, Any] = {
-            "timestamp": timestamp,
-            "monotonic_timestamp": monotonic_ts,
-            "status": "ok" if (altitude or attitude or raw_imu or rangefinder_m is not None) else "no-data",
+        telemetry = {
+            "timestamp": now,
+            "monotonic_timestamp": monotonic_now,
+            "status": "ok",
         }
+        errors: list[str] = []
 
-        if altitude:
+        try:
+            altitude = self._client.get_altitude()
+        except MspError as exc:
+            altitude = None
+            errors.append(f"altitude: {exc}")
+        except Exception as exc:  # pragma: no cover - defensive
+            altitude = None
+            errors.append(f"altitude: {exc}")
+
+        if altitude is not None:
             telemetry["altitude_m"] = altitude.altitude_m
             telemetry["vertical_speed_ms"] = altitude.vertical_speed_ms
-        if attitude:
+
+        try:
+            attitude = self._client.get_attitude()
+        except MspError as exc:
+            attitude = None
+            errors.append(f"attitude: {exc}")
+        except Exception as exc:  # pragma: no cover - defensive
+            attitude = None
+            errors.append(f"attitude: {exc}")
+
+        if attitude is not None:
             telemetry["attitude_deg"] = {
                 "roll": attitude.roll_deg,
                 "pitch": attitude.pitch_deg,
                 "yaw": attitude.yaw_deg,
             }
-        if raw_imu:
+
+        try:
+            raw_imu = self._client.get_raw_imu()
+        except MspError as exc:
+            raw_imu = None
+            errors.append(f"raw_imu: {exc}")
+        except Exception as exc:  # pragma: no cover - defensive
+            raw_imu = None
+            errors.append(f"raw_imu: {exc}")
+
+        if raw_imu is not None:
             telemetry["gyro_dps"] = raw_imu.gyro_dps(self._GYRO_SCALE)
             telemetry["accel_ms2"] = raw_imu.accel_ms2(self._IMU_SCALE)
 
+        rangefinder_m = self._rangefinder_distance()
         if rangefinder_m is not None:
             telemetry["height_over_ground_m"] = rangefinder_m
             telemetry["height_source"] = "rangefinder"
-        elif altitude:
+        elif altitude is not None:
             telemetry["height_over_ground_m"] = altitude.altitude_m
             telemetry["height_source"] = "altitude"
         else:
             telemetry["height_over_ground_m"] = None
             telemetry["height_source"] = "unknown"
 
+        if errors:
+            telemetry["errors"] = errors
+            telemetry["status"] = "partial"
+        elif not (
+            "altitude_m" in telemetry or "attitude_deg" in telemetry or "gyro_dps" in telemetry or rangefinder_m is not None
+        ):
+            telemetry["status"] = "no-data"
+
+        telemetry["captured_at"] = now
+        if self._last_sample_time:
+            telemetry["sample_age"] = now - self._last_sample_time
+        else:
+            telemetry["sample_age"] = 0.0
+        self._last_sample_time = now
         return telemetry
 
     def _rangefinder_distance(self) -> Optional[float]:
         if self._client is None or not self._rangefinder_supported:
             return None
         try:
-            distance = self._client.get_rangefinder()
+            return self._client.get_rangefinder()
         except MspError as exc:
             if not self._rangefinder_warned:
                 LOGGER.debug("Rangefinder MSP unsupported: %s", exc)
                 self._rangefinder_warned = True
             self._rangefinder_supported = False
-            return None
         except Exception as exc:
             if not self._rangefinder_warned:
                 LOGGER.debug("Rangefinder read failed: %s", exc)
                 self._rangefinder_warned = True
-            return None
-        return distance
+        return None
 
     def close(self) -> None:
-        if self._poll_thread is not None:
-            self._stop_event.set()
-            self._poll_thread.join(timeout=1.0)
-            self._poll_thread = None
         if self._client is not None:
             try:
                 self._client.close()
@@ -502,7 +486,7 @@ class RpiCameraStream:
 
         fps_rounded = max(1, int(round(self._fps)))
         base_cmd = (
-            f"{rpicam_path} -n -t 0 "
+            f"stdbuf -oL -eL {rpicam_path} -n -t 0 "
             f"--width {self._width} --height {self._height} --framerate {fps_rounded} "
             "--codec h264 --inline --intra 5 --profile baseline --denoise cdn_off -o - "
         )
@@ -511,19 +495,18 @@ class RpiCameraStream:
             host, port = self._network_sink
             pipeline = (
                 f"{base_cmd}"
-                f"| tee >(ffmpeg -loglevel warning -fflags nobuffer -flags low_delay "
-                f"-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 "
-                f"-f h264 -i - -c copy -f mpegts "
+                f"| tee >(stdbuf -oL -eL {ffmpeg_path} -loglevel warning -re -fflags nobuffer -flags low_delay "
+                f"-thread_queue_size 512 -f h264 -i - -c copy -f mpegts "
                 f"\"udp://{host}:{port}?pkt_size=1316&reuse=1\") "
-                f"| {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
-                "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
+                f"| stdbuf -oL -eL {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
+                "-thread_queue_size 512 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
                 "-f rawvideo -pix_fmt bgr24 pipe:1"
             )
         else:
             pipeline = (
                 f"{base_cmd}"
-                f"| {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
-                "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
+                f"| stdbuf -oL -eL {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
+                "-thread_queue_size 512 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
                 "-f rawvideo -pix_fmt bgr24 pipe:1"
             )
         LOGGER.info("Starting rpicam-vid pipeline")
