@@ -8,5 +8,5 @@ lfg:
 
 save-from-local:
     rsync -a --ignore-existing -e ssh serveradmin@192.168.178.239:~/captures/ /root/drone/captures
-    cp /root/drone/captures /mnt/smb/caputures/
+    cp -r /root/drone/captures /mnt/smb/caputures/
 

@@ -21,6 +21,7 @@ HEIGHT="${HEIGHT:-720}"
 FPS="${FPS:-30}"
 INTRA="${INTRA:-5}"
 PROFILE="${PROFILE:-baseline}"
+ROTATION="${ROTATION:-0}"
 
 if [[ $# -ge 1 ]]; then
   TARGET_IP="$1"
@@ -51,6 +52,7 @@ set -o pipefail
       --inline \
       --intra "${INTRA}" \
       --profile "${PROFILE}" \
+      --rotation "${ROTATION}" \
       --denoise cdn_off \
       -o - \
   | stdbuf -oL -eL \

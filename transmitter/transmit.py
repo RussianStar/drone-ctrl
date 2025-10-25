@@ -122,6 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--width", type=int, default=640, help="Camera frame width.")
     parser.add_argument("--height", type=int, default=480, help="Camera frame height.")
     parser.add_argument("--fps", type=float, default=60.0, help="Target frame rate for capture and uplink.")
+    parser.add_argument(
+        "--rotation",
+        type=int,
+        choices=(0, 90, 180, 270),
+        default=0,
+        help="Rotate camera output clockwise by the specified angle (degrees).",
+    )
     parser.add_argument("--encoding", choices=("h264",), default="h264", help="Video encoding (fixed to h264).")
     parser.add_argument(
         "--video-host",
@@ -434,12 +441,14 @@ class VideoStreamer:
         output_path: Path,
         *,
         network_sink: Optional[Tuple[str, int]] = None,
+        rotation: int = 0,
     ) -> None:
         self._width = width
         self._height = height
         self._fps = fps if fps > 0 else 30.0
         self._output_path = output_path
         self._network_sink = network_sink
+        self._rotation = rotation
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._stderr_thread: Optional[threading.Thread] = None
         self._stderr_tail: deque[str] = deque(maxlen=50)
@@ -460,7 +469,8 @@ class VideoStreamer:
         base_cmd = (
             f"stdbuf -oL -eL {rpicam_path} -n -t 0 "
             f"--width {self._width} --height {self._height} --framerate {fps_rounded} "
-            "--codec h264 --inline --intra 5 --profile baseline --denoise cdn_off -o - "
+            f"--codec h264 --inline --intra 5 --profile baseline --rotation {self._rotation} "
+            "--denoise cdn_off -o - "
         )
 
         ffmpeg_prefix = (
@@ -802,7 +812,14 @@ def run(args: argparse.Namespace) -> None:
             raise RuntimeError("H264 streaming currently supports UDP only.")
         udp_sink = (video_host, args.video_port)
 
-    streamer = VideoStreamer(width, height, fps, recorder.video_path, network_sink=udp_sink)
+    streamer = VideoStreamer(
+        width,
+        height,
+        fps,
+        recorder.video_path,
+        network_sink=udp_sink,
+        rotation=args.rotation,
+    )
     try:
         streamer.start()
     except Exception:
