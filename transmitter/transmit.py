@@ -278,7 +278,7 @@ class TelemetrySampler:
 
             with self._lock:
                 self._last_sample = sample
-                self._last_sample_time = sample.get("monotonic_timestamp", time.monotonic())
+                self._last_sample_time = sample.get("timestamp", time.time())
 
             elapsed = time.monotonic() - start
             remaining = self._poll_interval - elapsed
@@ -966,6 +966,7 @@ def run(args: argparse.Namespace) -> None:
                 height_agl = telemetry_sample.get("height_over_ground_m")
                 climb_rate = telemetry_sample.get("vertical_speed_ms")
                 attitude = telemetry_sample.get("attitude_deg") or {}
+                sample_age = telemetry_sample.get("sample_age")
 
                 def _float_or_nan(value) -> float:
                     try:
@@ -974,9 +975,10 @@ def run(args: argparse.Namespace) -> None:
                         return float("nan")
 
                 LOGGER.info(
-                    "frames=%d status=%s alt=%.2fm hagl=%.2fm climb=%.2fm/s roll=%.1f° pitch=%.1f° yaw=%.1f°",
+                    "frames=%d status=%s age=%.3fs alt=%.2fm hagl=%.2fm climb=%.2fm/s roll=%.1f° pitch=%.1f° yaw=%.1f°",
                     frame_index,
                     status,
+                    _float_or_nan(sample_age),
                     _float_or_nan(altitude_value),
                     _float_or_nan(height_agl),
                     _float_or_nan(climb_rate),
