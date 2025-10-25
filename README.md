@@ -103,7 +103,7 @@ The repository now exposes an explicit split between the **transmitter** (drone 
    - Prefer H.264 on constrained links:
      ```bash
      scripts/run_transmitter.sh \
-         --target-host <ground-ip> --target-port 8765 --protocol tcp \
+         --target-host 192.168.178.31 --target-port 8765 --protocol tcp \
          --video-port 5000 --encoding h264 --fps 30
      ```
      - Telemetry continues over TCP (JSON frames without embedded images).

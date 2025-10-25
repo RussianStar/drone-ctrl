@@ -64,7 +64,6 @@
       ansible.builtin.shell: |
         set -e
         source "{{ venv_path }}/bin/activate"
-        "{{ entrypoint_script }}" --target-host "{{ target_host }}"
       args:
         executable: /bin/bash
         chdir: "{{ repo_root }}"

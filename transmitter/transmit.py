@@ -447,17 +447,18 @@ class RpiCameraStream:
             pipeline = (
                 f"{base_cmd}"
                 f"| tee >(ffmpeg -loglevel warning -fflags nobuffer -flags low_delay "
-                f"-thread_queue_size 512 -f h264 -i - -c copy -f mpegts "
+                f"-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 "
+                f"-f h264 -i - -c copy -f mpegts "
                 f"\"udp://{host}:{port}?pkt_size=1316&reuse=1\") "
                 f"| {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
-                "-thread_queue_size 256 -f h264 -i - "
+                "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
                 "-f rawvideo -pix_fmt bgr24 pipe:1"
             )
         else:
             pipeline = (
                 f"{base_cmd}"
                 f"| {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
-                "-thread_queue_size 256 -f h264 -i - "
+                "-thread_queue_size 2048 -probesize 5000000 -analyzeduration 0 -f h264 -i - "
                 "-f rawvideo -pix_fmt bgr24 pipe:1"
             )
         LOGGER.info("Starting rpicam-vid pipeline")
