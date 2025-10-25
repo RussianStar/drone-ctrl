@@ -27,6 +27,8 @@ UV_ARGS=(
   --no-build
   --index-url "${INDEX_URL}"
   --only-binary=:all:
+  --index-strategy
+  unsafe-best-match
 )
 if [ -n "${EXTRA_INDEX_URL}" ]; then
   UV_ARGS+=("--extra-index-url" "${EXTRA_INDEX_URL}")

@@ -310,7 +310,7 @@ class TelemetrySampler:
                 "accel_ms2": (0.0, 0.0, 0.0),
             }
             if not self._logged_first_sample:
-                logger.debug("Telemetry fallback sample: %s", sample)
+                logger.info("Telemetry fallback sample: %s", sample)
                 self._logged_first_sample = True
             return sample
 
@@ -357,7 +357,7 @@ class TelemetrySampler:
             "accel_ms2": accel_ms2,
         }
         if not self._logged_first_sample:
-            logger.debug("Telemetry first sample: %s", sample)
+            logger.info("Telemetry sample: %s", sample)
             self._logged_first_sample = True
         return sample
 
