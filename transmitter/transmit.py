@@ -14,8 +14,11 @@ import argparse
 import base64
 import json
 import logging
+import shutil
 import socket
+import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -26,7 +29,7 @@ if __package__ is None or __package__ == "":
     # Allow running as a script without installing the package.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from drone.mission_control.drivers.camera import CameraConfig, CameraStream
+from drone.mission_control.drivers.camera import CameraConfig, CameraStream, Frame
 from drone.mission_control.drivers.fc_inav_msp import (
     Altitude,
     Attitude,
@@ -43,6 +46,14 @@ except Exception as exc:  # pragma: no cover - optional dependency
 else:
     CV2_IMPORT_ERROR = None
 
+try:  # pragma: no cover - optional dependency
+    import numpy as np  # type: ignore
+except Exception as exc:  # pragma: no cover - optional dependency
+    np = None
+    NUMPY_IMPORT_ERROR = exc
+else:
+    NUMPY_IMPORT_ERROR = None
+
 
 LOGGER = logging.getLogger("transmitter")
 
@@ -50,6 +61,11 @@ LOGGER = logging.getLogger("transmitter")
 def ensure_cv2() -> None:
     if cv2 is None:
         raise RuntimeError("opencv-python is required for video transmission") from CV2_IMPORT_ERROR
+
+
+def ensure_numpy() -> None:
+    if np is None:
+        raise RuntimeError("numpy is required for rpicam capture support") from NUMPY_IMPORT_ERROR
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -66,8 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--camera",
         type=str,
-        default="auto",
-        help="Camera source (index/path). Use 'auto' to prefer the Pi libcamera pipeline.",
+        default="rpicam",
+        help="Camera source (rpicam, auto, libcamera, v4l2, index, or path).",
     )
     parser.add_argument("--width", type=int, default=1280, help="Camera frame width.")
     parser.add_argument("--height", type=int, default=720, help="Camera frame height.")
@@ -86,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--status-interval",
         type=float,
-        default=5.0,
+        default=1.0,
         help="Seconds between progress log messages.",
     )
     parser.add_argument(
@@ -306,15 +322,148 @@ class LocalRecorder:
         return metadata
 
 
-def start_camera_stream(camera_arg: str, width: int, height: int, fps: float) -> tuple[CameraStream, Dict[str, Any]]:
+class RpiCameraStream:
+    """Capture frames using rpicam-vid piped through ffmpeg when OpenCV cannot access V4L2."""
+
+    def __init__(self, width: int, height: int, fps: float) -> None:
+        ensure_cv2()
+        ensure_numpy()
+        self._width = width
+        self._height = height
+        self._fps = fps if fps > 0 else 30.0
+        self._frame_bytes = width * height * 3
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._stdout = None
+        self._stderr_thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        rpicam_path = shutil.which("rpicam-vid") or "/usr/bin/rpicam-vid"
+        ffmpeg_path = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        if not Path(str(rpicam_path)).exists():
+            raise FileNotFoundError("rpicam-vid not found; install libcamera-apps")
+        if not Path(str(ffmpeg_path)).exists():
+            raise FileNotFoundError("ffmpeg not found; install ffmpeg package")
+
+        fps_rounded = max(1, int(round(self._fps)))
+        pipeline = (
+            f"{rpicam_path} -n -t 0 "
+            f"--width {self._width} --height {self._height} --framerate {fps_rounded} "
+            "--codec h264 --inline --intra 5 --profile baseline --denoise cdn_off -o - "
+            f"| {ffmpeg_path} -loglevel warning -fflags nobuffer -flags low_delay "
+            "-thread_queue_size 256 -f h264 -i - "
+            "-f rawvideo -pix_fmt bgr24 pipe:1"
+        )
+        LOGGER.info("Starting rpicam-vid pipeline")
+        self._proc = subprocess.Popen(
+            ["/bin/bash", "-lc", pipeline],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        assert self._proc.stdout is not None
+        self._stdout = self._proc.stdout
+
+        if self._proc.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                args=(self._proc.stderr,),
+                daemon=True,
+            )
+            self._stderr_thread.start()
+
+        time.sleep(0.1)
+        if self._proc.poll() is not None:
+            raise RuntimeError("rpicam-vid pipeline exited immediately; check camera availability")
+
+    @staticmethod
+    def _drain_stderr(stream) -> None:
+        try:
+            for raw_line in iter(stream.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    LOGGER.debug("[rpicam] %s", line)
+        finally:
+            stream.close()
+
+    def read(self) -> Optional[Frame]:
+        if self._stdout is None:
+            return None
+        raw = self._read_exact(self._frame_bytes)
+        if raw is None:
+            return None
+        image = np.frombuffer(raw, dtype=np.uint8).reshape((self._height, self._width, 3))
+        return Frame(image=image.copy(), timestamp=time.monotonic())
+
+    def stop(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+        finally:
+            self._proc = None
+            self._stdout = None
+
+    def _read_exact(self, size: int) -> Optional[bytes]:
+        if self._stdout is None:
+            return None
+        buffer = bytearray(size)
+        view = memoryview(buffer)
+        offset = 0
+        while offset < size:
+            chunk = self._stdout.read(size - offset)
+            if not chunk:
+                return None
+            view[offset : offset + len(chunk)] = chunk
+            offset += len(chunk)
+        return bytes(buffer)
+
+
+def start_camera_stream(camera_arg: str, width: int, height: int, fps: float) -> tuple[object, Dict[str, Any]]:
+    """Determine the best available capture backend for the current host."""
+
     ensure_cv2()
 
-    camera_arg = (camera_arg or "auto").strip()
+    camera_arg = (camera_arg or "rpicam").strip()
     token_lower = camera_arg.lower()
+    errors: list[str] = []
+    tried_rpicam = False
 
-    pipeline_meta: Optional[Dict[str, Any]] = None
-    pipeline_config: Optional[CameraConfig] = None
+    def try_rpicam(label: str) -> tuple[object, Dict[str, Any]]:
+        nonlocal tried_rpicam
+        tried_rpicam = True
+        rpi_camera = RpiCameraStream(width, height, fps)
+        rpi_camera.start()
+        meta = {
+            "mode": "rpicam_ffmpeg",
+            "label": label,
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }
+        LOGGER.info("Camera started using %s", label)
+        return rpi_camera, meta
+
+    def try_opencv(label: str, config: CameraConfig, base_meta: Dict[str, Any]) -> tuple[CameraStream, Dict[str, Any]]:
+        camera = CameraStream(config)
+        camera.start()
+        meta = dict(base_meta)
+        meta["label"] = label
+        meta.setdefault("mode", "opencv")
+        if config.gstreamer_pipeline:
+            meta.setdefault("pipeline", config.gstreamer_pipeline)
+        if config.backend is not None:
+            meta.setdefault("backend", "gstreamer")
+        LOGGER.info("Camera started using %s", label)
+        return camera, meta
+
     gstreamer_backend = getattr(cv2, "CAP_GSTREAMER", None)
+    pipeline_config: Optional[CameraConfig] = None
+    pipeline_meta: Dict[str, Any] = {}
     if gstreamer_backend is not None:
         pipeline_string = build_libcamera_pipeline(width, height, fps)
         pipeline_config = CameraConfig(
@@ -322,63 +471,58 @@ def start_camera_stream(camera_arg: str, width: int, height: int, fps: float) ->
             backend=gstreamer_backend,
             resolution=(width, height),
         )
-        pipeline_meta = {
-            "mode": "libcamera_pipeline",
-            "pipeline": pipeline_string,
-            "backend": "gstreamer",
-        }
+        pipeline_meta = {"mode": "libcamera_pipeline", "pipeline": pipeline_string, "backend": "gstreamer"}
     else:
         LOGGER.debug("OpenCV built without GStreamer backend; libcamera pipeline unavailable.")
 
-    attempts: list[tuple[str, CameraConfig, Dict[str, Any]]] = []
+    def handle_error(label: str, exc: Exception) -> None:
+        message = f"{label}: {exc}"
+        errors.append(message)
+        LOGGER.warning("Camera start failed using %s: %s", label, exc)
 
-    if token_lower in {"auto", "libcamera"}:
-        if pipeline_config is not None:
-            attempts.append(("libcamera pipeline", pipeline_config, dict(pipeline_meta or {})))
-        if token_lower == "auto":
-            attempts.append(
-                ("v4l2 index 0", CameraConfig(source=0, resolution=(width, height)), {"mode": "device", "source": 0}),
-            )
-    else:
+    # Preferred order for AUTO/rpicam hosts: rpicam pipeline → libcamera (OpenCV) → V4L2.
+    if token_lower in {"rpicam", "auto"}:
+        try:
+            return try_rpicam("rpicam pipeline")
+        except Exception as exc:
+            handle_error("rpicam pipeline", exc)
+            if token_lower == "rpicam":
+                raise RuntimeError("Failed to open camera. Attempts: " + " | ".join(errors)) from exc
+
+    if token_lower in {"auto", "libcamera"} and pipeline_config is not None:
+        try:
+            return try_opencv("libcamera pipeline", pipeline_config, pipeline_meta)
+        except Exception as exc:
+            handle_error("libcamera pipeline", exc)
+
+    if token_lower in {"auto", "v4l2"}:
+        try:
+            config = CameraConfig(source=0, resolution=(width, height))
+            return try_opencv("v4l2 index 0", config, {"mode": "device", "source": 0})
+        except Exception as exc:
+            handle_error("v4l2 index 0", exc)
+
+    # Explicit index/path (e.g. "--camera 0" or "/dev/video2").
+    if token_lower not in {"auto", "rpicam", "libcamera", "v4l2"}:
         try:
             source: int | str = int(camera_arg)
         except ValueError:
             source = camera_arg
-        attempts.append(
-            (
-                f"camera source {source}",
-                CameraConfig(source=source, resolution=(width, height)),
-                {"mode": "device", "source": source},
-            )
-        )
-        if pipeline_config is not None:
-            attempts.append(("libcamera pipeline", pipeline_config, dict(pipeline_meta or {})))
-
-    if not attempts:
-        raise RuntimeError("No camera configurations available for the requested camera setting.")
-
-    errors: list[str] = []
-    for label, config, meta in attempts:
-        camera = CameraStream(config)
         try:
-            camera.start()
-            LOGGER.info("Camera started using %s", label)
-            meta["label"] = label
-            if config.gstreamer_pipeline:
-                meta.setdefault("pipeline", config.gstreamer_pipeline)
-                LOGGER.debug("libcamera pipeline: %s", config.gstreamer_pipeline)
-            if config.backend is not None:
-                meta.setdefault("backend", "gstreamer")
-            return camera, meta
+            config = CameraConfig(source=source, resolution=(width, height))
+            return try_opencv(f"camera source {source}", config, {"mode": "device", "source": source})
         except Exception as exc:
-            errors.append(f"{label}: {exc}")
-            LOGGER.warning("Camera start failed using %s: %s", label, exc)
-            try:
-                camera.stop()
-            except Exception:
-                pass
+            handle_error(f"camera source {source}", exc)
 
-    raise RuntimeError("Failed to open camera. Attempts: " + " | ".join(errors))
+    if not tried_rpicam:
+        try:
+            return try_rpicam("rpicam fallback pipeline")
+        except Exception as exc:
+            handle_error("rpicam fallback pipeline", exc)
+
+    if errors:
+        raise RuntimeError("Failed to open camera. Attempts: " + " | ".join(errors))
+    raise RuntimeError("Failed to open camera; no attempts were possible.")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -498,9 +642,26 @@ def run(args: argparse.Namespace) -> None:
             now = time.monotonic()
             if args.status_interval > 0 and (now - last_status_log) >= args.status_interval:
                 status = telemetry_sample.get("status")
-                altitude = telemetry_sample.get("altitude_m")
-                altitude_value = float(altitude) if altitude is not None else float("nan")
-                LOGGER.info("frames=%d telemetry=%s altitude=%.2f", frame_index, status, altitude_value)
+                altitude_value = telemetry_sample.get("altitude_m")
+                climb_rate = telemetry_sample.get("vertical_speed_ms")
+                attitude = telemetry_sample.get("attitude_deg") or {}
+
+                def _float_or_nan(value) -> float:
+                    try:
+                        return float(value)
+                    except (TypeError, ValueError):
+                        return float("nan")
+
+                LOGGER.info(
+                    "frames=%d status=%s alt=%.2fm climb=%.2fm/s roll=%.1f° pitch=%.1f° yaw=%.1f°",
+                    frame_index,
+                    status,
+                    _float_or_nan(altitude_value),
+                    _float_or_nan(climb_rate),
+                    _float_or_nan(attitude.get("roll")),
+                    _float_or_nan(attitude.get("pitch")),
+                    _float_or_nan(attitude.get("yaw")),
+                )
                 last_status_log = now
 
             if frame_period > 0:

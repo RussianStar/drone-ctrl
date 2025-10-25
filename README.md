@@ -36,8 +36,8 @@ how individual components are expected to expand.
        --resolution 640x480 \
        --hz 60 \
        --duration 120 \
-       --msp-port COM5 \
-       --baud 115200 \
+      --msp-port COM5 \
+      --msp-baud 115200 \
        --tof \
        --tof-quality-threshold 0.2
    ```
@@ -76,10 +76,11 @@ The repository now exposes an explicit split between the **transmitter** (drone 
        --msp-port /dev/serial0 --msp-baud 115200
    ```
    - Writes `video.mp4`, `telemetry.jsonl`, and `metadata.json` under `/home/serveradmin/captures/<timestamp>_<session>/`.
-   - Streaming is enabled by default; update the destination with `--target-host/--target-port`, or add `--no-stream` to capture locally without an uplink.
-   - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
-   - The transmitter uses the libcamera pipeline by default; pass `--camera 0` or a custom path if you prefer a direct V4L2 source.
-   - Metadata includes the session id, resolution, frame rate, and local storage path so you can inspect or sync the dataset after a flight.
+  - Streaming is enabled by default; update the destination with `--target-host/--target-port`, or add `--no-stream` to capture locally without an uplink.
+  - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
+  - Capture defaults to the `rpicam-vid | ffmpeg` pipeline (matches the working systemd service). Use `--camera auto` if you want OpenCV to probe libcamera/V4L2 devices instead.
+  - Ensure `rpicam-vid` and `ffmpeg` are installed on the Pi; they power the default capture path.
+  - Metadata includes the session id, resolution, frame rate, and local storage path so you can inspect or sync the dataset after a flight.
 
 2. **(Optional) Stream live to the ground station**
    - Start the receiver on the ground (pick protocol to match the uplink):
@@ -106,7 +107,7 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 - The transmitter now focuses solely on MSP collection and camera streaming. Specify the camera source with `--camera`, resolution via `--width/--height`, and frame rate with `--fps`.
 - Local recordings land in `/home/serveradmin/captures/<session>` and include `video.mp4`, `telemetry.jsonl`, and `metadata.json`.
 - Streaming stays compatible with `receiver/receive.py`; the JSON payloads (`hello` + `frame`) are unchanged.
-- Use `--status-interval` (default 5 s) to keep an eye on live progress messages, and `--no-stream` when you want to capture locally without an uplink.
+- Use `--status-interval` (default 1 s) to keep an eye on live progress messages, and `--no-stream` when you want to capture locally without an uplink.
 - JPEG remains the default uplink encoding; switch to `--encoding png` if you prefer lossless frames.
 
 ### Deployment Notes
@@ -117,7 +118,8 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
   3. Launches `transmitter/transmit.py` with any CLI arguments you append to the unit.
 - Ensure the host has the `uv` binary preinstalled (e.g. `pipx install uv`) since the launcher relies on it.
 - The script also pre-creates `/home/serveradmin/captures` to keep datasets in a predictable location for retrieval.
-- When using a CSI camera, run `libcamera-hello --list-cameras` to verify detection; keep `--camera auto` (libcamera pipeline) unless you explicitly need a V4L2 device index.
+- Ensure `rpicam-vid` (libcamera-apps) and `ffmpeg` are installed; they provide the default capture path on Raspberry Pi systems.
+- When using a CSI camera, run `libcamera-hello --list-cameras` to verify detection; keep the default `--camera rpicam` unless you explicitly need a V4L2 device index.
 
 ### Ansible Automation
 
