@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime, timezone
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 if __package__ is None or __package__ == "":
     # Allow running as a script without installing the package.
@@ -91,6 +91,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fps", type=float, default=30.0, help="Target frame rate for capture and uplink.")
     parser.add_argument("--encoding", choices=("jpeg", "png"), default="jpeg", help="Image encoding for the uplink payload.")
     parser.add_argument("--jpeg-quality", type=int, default=90, help="JPEG quality (0-100) when encoding frames.")
+    parser.add_argument(
+        "--min-jpeg-quality",
+        type=int,
+        default=40,
+        help="Lower bound for adaptive JPEG quality when shrinking UDP payloads.",
+    )
     parser.add_argument("--msp-port", type=str, default="/dev/serial0", help="Serial port exposing MSP telemetry.")
     parser.add_argument("--msp-baud", type=int, default=115200, help="Baud rate for the MSP serial connection.")
     parser.add_argument("--msp-timeout", type=float, default=0.05, help="Serial read timeout in seconds.")
@@ -99,6 +105,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("/home/serveradmin/captures"),
         help="Directory for local video + telemetry captures.",
+    )
+    parser.add_argument(
+        "--network-downscale-width",
+        type=int,
+        default=640,
+        help="Downscale network stream to this width when UDP payloads exceed the datagram limit (0 to disable).",
     )
     parser.add_argument(
         "--status-interval",
@@ -600,6 +612,8 @@ def run(args: argparse.Namespace) -> None:
     last_status_log = time.monotonic()
     frame_index = 0
     previous_timestamp: Optional[float] = None
+    current_network_quality = args.jpeg_quality
+    current_network_resize: Optional[Tuple[int, int]] = None
 
     try:
         while True:
@@ -629,24 +643,88 @@ def run(args: argparse.Namespace) -> None:
             recorder.record(frame.image, telemetry_entry)
 
             if network_client is not None:
-                try:
-                    encoded_frame = encode_frame(frame.image, args.encoding, args.jpeg_quality)
-                    network_client.send(
-                        {
-                            "type": "frame",
-                            "session_id": session_id,
-                            "frame_index": frame_index,
-                            "frame_timestamp": frame_timestamp,
-                            "frame_timestamp_unix": frame_unix,
-                            "frame_dt": frame_dt,
-                            "sent_timestamp": time.time(),
-                            "telemetry": telemetry_sample,
-                            "encoding": args.encoding,
-                            "image_base64": base64.b64encode(encoded_frame).decode("ascii"),
-                        }
+                network_image = frame.image
+                if current_network_resize is not None:
+                    network_image = cv2.resize(
+                        frame.image,
+                        current_network_resize,
+                        interpolation=cv2.INTER_AREA,
                     )
-                except Exception as exc:
-                    LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
+
+                attempt_quality = current_network_quality
+                while True:
+                    encoded_frame = encode_frame(network_image, args.encoding, attempt_quality)
+                    image_base64 = base64.b64encode(encoded_frame).decode("ascii")
+                    payload = {
+                        "type": "frame",
+                        "session_id": session_id,
+                        "frame_index": frame_index,
+                        "frame_timestamp": frame_timestamp,
+                        "frame_timestamp_unix": frame_unix,
+                        "frame_dt": frame_dt,
+                        "sent_timestamp": time.time(),
+                        "telemetry": telemetry_sample,
+                        "encoding": args.encoding,
+                        "image_base64": image_base64,
+                        "network": {
+                            "quality": attempt_quality if args.encoding == "jpeg" else None,
+                            "resolution": {
+                                "width": network_image.shape[1],
+                                "height": network_image.shape[0],
+                            },
+                        },
+                    }
+
+                    try:
+                        network_client.send(payload)
+                        if attempt_quality != current_network_quality:
+                            LOGGER.info(
+                                "Adjusted network JPEG quality to %d (previous %d)",
+                                attempt_quality,
+                                current_network_quality,
+                            )
+                            current_network_quality = attempt_quality
+                        break
+                    except RuntimeError as exc:
+                        message = str(exc).lower()
+                        if args.protocol == "udp" and "payload too large" in message:
+                            if args.encoding == "jpeg" and attempt_quality > min_jpeg_quality:
+                                next_quality = max(min_jpeg_quality, attempt_quality - 10)
+                                if next_quality != attempt_quality:
+                                    LOGGER.warning(
+                                        "Frame %d UDP payload too large (%d bytes); reducing JPEG quality %d -> %d",
+                                        frame_index,
+                                        len(encoded_frame),
+                                        attempt_quality,
+                                        next_quality,
+                                    )
+                                    attempt_quality = next_quality
+                                    continue
+                            if (
+                                network_downscale_width > 0
+                                and current_network_resize is None
+                                and frame.image.shape[1] > network_downscale_width
+                            ):
+                                new_w = network_downscale_width
+                                new_h = max(1, int(frame.image.shape[0] * new_w / frame.image.shape[1]))
+                                current_network_resize = (new_w, new_h)
+                                network_image = cv2.resize(
+                                    frame.image,
+                                    current_network_resize,
+                                    interpolation=cv2.INTER_AREA,
+                                )
+                                attempt_quality = args.jpeg_quality
+                                LOGGER.warning(
+                                    "Downscaling network stream to %dx%d to stay within UDP payload limits",
+                                    new_w,
+                                    new_h,
+                                )
+                                continue
+                        LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
+                        break
+                    except Exception as exc:
+                        LOGGER.error("Failed to send frame %d: %s", frame_index, exc)
+                        break
 
             frame_index += 1
             previous_timestamp = frame_timestamp

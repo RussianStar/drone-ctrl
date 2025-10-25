@@ -80,6 +80,7 @@ The repository now exposes an explicit split between the **transmitter** (drone 
   - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
   - Capture defaults to the `rpicam-vid | ffmpeg` pipeline (matches the working systemd service). Use `--camera auto` if you want OpenCV to probe libcamera/V4L2 devices instead.
   - Ensure `rpicam-vid` and `ffmpeg` are installed on the Pi; they power the default capture path.
+  - UDP payloads are trimmed automatically: the transmitter drops JPEG quality (bounded by `--min-jpeg-quality`, default 40) and, if needed, downsizes the network stream to `--network-downscale-width` (default 640px) while keeping the local recording at full resolution.
   - Metadata includes the session id, resolution, frame rate, and local storage path so you can inspect or sync the dataset after a flight.
 
 2. **(Optional) Stream live to the ground station**
@@ -108,6 +109,7 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 - Local recordings land in `/home/serveradmin/captures/<session>` and include `video.mp4`, `telemetry.jsonl`, and `metadata.json`.
 - Streaming stays compatible with `receiver/receive.py`; the JSON payloads (`hello` + `frame`) are unchanged.
 - Use `--status-interval` (default 1 s) to keep an eye on live progress messages, and `--no-stream` when you want to capture locally without an uplink.
+- Fine-tune bandwidth with `--jpeg-quality`, `--min-jpeg-quality`, and `--network-downscale-width` (set to 0 to disable resizing); these only affect the network copy, not the on-disk recording.
 - JPEG remains the default uplink encoding; switch to `--encoding png` if you prefer lossless frames.
 
 ### Deployment Notes
