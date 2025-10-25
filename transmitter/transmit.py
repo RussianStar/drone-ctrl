@@ -122,7 +122,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--width", type=int, default=1280, help="Camera frame width.")
     parser.add_argument("--height", type=int, default=720, help="Camera frame height.")
     parser.add_argument("--fps", type=float, default=30.0, help="Target frame rate for capture and uplink.")
-    parser.add_argument("--encoding", choices=("jpeg", "png"), default="jpeg", help="Image encoding for the uplink payload.")
+    parser.add_argument(
+        "--encoding",
+        choices=("jpeg", "png", "h264"),
+        default="jpeg",
+        help="Image encoding for the uplink payload (h264 streams video over UDP).",
+    )
     parser.add_argument("--jpeg-quality", type=int, default=90, help="JPEG quality (0-100) when encoding frames.")
     parser.add_argument(
         "--min-jpeg-quality",
