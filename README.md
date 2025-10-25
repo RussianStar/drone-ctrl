@@ -70,17 +70,16 @@ The repository now exposes an explicit split between the **transmitter** (drone 
 
 1. **Capture locally on the drone companion**
    ```bash
-   scripts/run_transmitter.sh --camera 0 --resolution 640x480 --hz 30 \
+   scripts/run_transmitter.sh \
+       --width 640 --height 480 --fps 30 \
        --encoding jpeg --jpeg-quality 95 \
-       --msp-port /dev/serial0 --baud 115200 \
-       --camera-calibration configs/rpi_cam_calibration.json \
-       --auto-exposure false --exposure 0.01 --auto-white-balance false --white-balance-temp 5000
+       --msp-port /dev/serial0 --msp-baud 115200
    ```
-   - Defaults to **local recording only**; each run writes `video.mp4`, `telemetry.jsonl`, and `metadata.json` under `/home/serveradmin/captures/<timestamp>_<session>/`.
-  - Streaming is enabled by default; update the destination with `--target-host/--target-port`, or add `--no-stream` to capture locally without an uplink.
-  - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
-  - OpenCV defaults to camera index `0`; override with `--camera` when you have multiple inputs or a custom device path.
-  - Metadata includes the session id, resolution, frame rate, and local storage path so you can inspect or sync the dataset after a flight.
+   - Writes `video.mp4`, `telemetry.jsonl`, and `metadata.json` under `/home/serveradmin/captures/<timestamp>_<session>/`.
+   - Streaming is enabled by default; update the destination with `--target-host/--target-port`, or add `--no-stream` to capture locally without an uplink.
+   - The launcher bootstraps `.venv` with `uv venv` and installs `transmitter/requirements.txt` automatically before every run, making it safe to invoke from systemd.
+   - The transmitter uses the libcamera pipeline by default; pass `--camera 0` or a custom path if you prefer a direct V4L2 source.
+   - Metadata includes the session id, resolution, frame rate, and local storage path so you can inspect or sync the dataset after a flight.
 
 2. **(Optional) Stream live to the ground station**
    - Start the receiver on the ground (pick protocol to match the uplink):
@@ -94,7 +93,7 @@ The repository now exposes an explicit split between the **transmitter** (drone 
      ```bash
      scripts/run_transmitter.sh \
          --target-host <ground-ip> --target-port 8765 --protocol udp \
-         --camera 0 --width 640 --height 480 --fps 30 \
+         --width 640 --height 480 --fps 30 \
          --encoding jpeg --jpeg-quality 85
      ```
      - UDP keeps latency low; large frames that exceed a single datagram are skipped (switch to TCP with `--protocol tcp` if you need lossless PNG uplink).
@@ -118,7 +117,7 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
   3. Launches `transmitter/transmit.py` with any CLI arguments you append to the unit.
 - Ensure the host has the `uv` binary preinstalled (e.g. `pipx install uv`) since the launcher relies on it.
 - The script also pre-creates `/home/serveradmin/captures` to keep datasets in a predictable location for retrieval.
-- When using a CSI camera, OpenCV typically exposes it as camera index `0`; if you need to confirm, run `libcamera-hello --list-cameras` once and adjust the transmitter's `--camera` argument accordingly.
+- When using a CSI camera, run `libcamera-hello --list-cameras` to verify detection; keep `--camera auto` (libcamera pipeline) unless you explicitly need a V4L2 device index.
 
 ### Ansible Automation
 

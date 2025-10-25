@@ -63,7 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Transport protocol used for telemetry/video frames.",
     )
     parser.add_argument("--session-id", type=str, default=None, help="Override session identifier (auto-generated otherwise).")
-    parser.add_argument("--camera", type=str, default="0", help="Camera source index or path understood by OpenCV.")
+    parser.add_argument(
+        "--camera",
+        type=str,
+        default="auto",
+        help="Camera source (index/path). Use 'auto' to prefer the Pi libcamera pipeline.",
+    )
     parser.add_argument("--width", type=int, default=1280, help="Camera frame width.")
     parser.add_argument("--height", type=int, default=720, help="Camera frame height.")
     parser.add_argument("--fps", type=float, default=30.0, help="Target frame rate for capture and uplink.")
@@ -116,6 +121,15 @@ def encode_frame(image, encoding: str, jpeg_quality: int) -> bytes:
     if not ok:
         raise RuntimeError(f"Failed to encode frame as {encoding}")
     return encoded.tobytes()
+
+
+def build_libcamera_pipeline(width: int, height: int, fps: float) -> str:
+    fps_value = max(1, int(round(fps))) if fps > 0 else 30
+    return (
+        f"libcamerasrc ! video/x-raw,width={width},height={height},"
+        f"framerate={fps_value}/1,format=RGB ! videoconvert ! "
+        "video/x-raw,format=BGR ! appsink"
+    )
 
 
 class TelemetrySampler:
@@ -292,6 +306,81 @@ class LocalRecorder:
         return metadata
 
 
+def start_camera_stream(camera_arg: str, width: int, height: int, fps: float) -> tuple[CameraStream, Dict[str, Any]]:
+    ensure_cv2()
+
+    camera_arg = (camera_arg or "auto").strip()
+    token_lower = camera_arg.lower()
+
+    pipeline_meta: Optional[Dict[str, Any]] = None
+    pipeline_config: Optional[CameraConfig] = None
+    gstreamer_backend = getattr(cv2, "CAP_GSTREAMER", None)
+    if gstreamer_backend is not None:
+        pipeline_string = build_libcamera_pipeline(width, height, fps)
+        pipeline_config = CameraConfig(
+            gstreamer_pipeline=pipeline_string,
+            backend=gstreamer_backend,
+            resolution=(width, height),
+        )
+        pipeline_meta = {
+            "mode": "libcamera_pipeline",
+            "pipeline": pipeline_string,
+            "backend": "gstreamer",
+        }
+    else:
+        LOGGER.debug("OpenCV built without GStreamer backend; libcamera pipeline unavailable.")
+
+    attempts: list[tuple[str, CameraConfig, Dict[str, Any]]] = []
+
+    if token_lower in {"auto", "libcamera"}:
+        if pipeline_config is not None:
+            attempts.append(("libcamera pipeline", pipeline_config, dict(pipeline_meta or {})))
+        if token_lower == "auto":
+            attempts.append(
+                ("v4l2 index 0", CameraConfig(source=0, resolution=(width, height)), {"mode": "device", "source": 0}),
+            )
+    else:
+        try:
+            source: int | str = int(camera_arg)
+        except ValueError:
+            source = camera_arg
+        attempts.append(
+            (
+                f"camera source {source}",
+                CameraConfig(source=source, resolution=(width, height)),
+                {"mode": "device", "source": source},
+            )
+        )
+        if pipeline_config is not None:
+            attempts.append(("libcamera pipeline", pipeline_config, dict(pipeline_meta or {})))
+
+    if not attempts:
+        raise RuntimeError("No camera configurations available for the requested camera setting.")
+
+    errors: list[str] = []
+    for label, config, meta in attempts:
+        camera = CameraStream(config)
+        try:
+            camera.start()
+            LOGGER.info("Camera started using %s", label)
+            meta["label"] = label
+            if config.gstreamer_pipeline:
+                meta.setdefault("pipeline", config.gstreamer_pipeline)
+                LOGGER.debug("libcamera pipeline: %s", config.gstreamer_pipeline)
+            if config.backend is not None:
+                meta.setdefault("backend", "gstreamer")
+            return camera, meta
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+            LOGGER.warning("Camera start failed using %s: %s", label, exc)
+            try:
+                camera.stop()
+            except Exception:
+                pass
+
+    raise RuntimeError("Failed to open camera. Attempts: " + " | ".join(errors))
+
+
 def run(args: argparse.Namespace) -> None:
     ensure_cv2()
 
@@ -303,10 +392,8 @@ def run(args: argparse.Namespace) -> None:
     frame_period = 1.0 / fps if fps > 0 else 0.0
 
     telemetry = TelemetrySampler(args.msp_port, args.msp_baud, args.msp_timeout)
-    camera_config = CameraConfig(source=int(args.camera) if args.camera.isdigit() else args.camera, resolution=(width, height))
-    camera = CameraStream(camera_config)
     try:
-        camera.start()
+        camera, camera_meta = start_camera_stream(args.camera, width, height, fps)
     except Exception:
         telemetry.close()
         raise
@@ -334,6 +421,7 @@ def run(args: argparse.Namespace) -> None:
         "target_port": None if args.no_stream else args.target_port,
         "session_dir": str(recorder.session_dir),
     }
+    metadata["camera"] = camera_meta
 
     network_client: Optional[NetworkClient] = None
     if not args.no_stream:
