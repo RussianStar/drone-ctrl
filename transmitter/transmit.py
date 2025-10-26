@@ -132,6 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rotate camera output clockwise by the specified angle (degrees). "
         "Note: 90/270 require a transpose transform that current libcamera builds may not support.",
     )
+    parser.add_argument(
+        "--save-video",
+        action="store_true",
+        help="Persist the H264 video locally (default: disabled, rely on ground station recording).",
+    )
     parser.add_argument("--encoding", choices=("h264",), default="h264", help="Video encoding (fixed to h264).")
     parser.add_argument(
         "--video-host",
@@ -390,7 +395,7 @@ class NetworkClient:
 class LocalRecorder:
     """Persist telemetry locally and keep track of the recorded video artifact."""
 
-    def __init__(self, root: Path, session_slug: str, video_filename: str = "video.ts") -> None:
+    def __init__(self, root: Path, session_slug: str, video_filename: Optional[str] = "video.ts") -> None:
         root = root.expanduser()
         root.mkdir(parents=True, exist_ok=True)
 
@@ -402,7 +407,7 @@ class LocalRecorder:
         session_dir.mkdir(parents=True, exist_ok=True)
 
         self.session_dir = session_dir
-        self.video_path = session_dir / video_filename
+        self.video_path = session_dir / video_filename if video_filename else None
         self.telemetry_path = session_dir / "telemetry.jsonl"
         self._telemetry_file = self.telemetry_path.open("w", encoding="utf-8")
         self._samples = 0
@@ -424,7 +429,7 @@ class LocalRecorder:
     def finalize(self) -> Dict[str, Any]:
         metadata = {
             "samples": self._samples,
-            "video_path": self.video_path.name,
+            "video_path": self.video_path.name if self.video_path else None,
             "telemetry_path": self.telemetry_path.name,
             "session_dir": str(self.session_dir),
         }
@@ -441,7 +446,7 @@ class VideoStreamer:
         width: int,
         height: int,
         fps: float,
-        output_path: Path,
+        local_path: Optional[Path],
         *,
         network_sink: Optional[Tuple[str, int]] = None,
         rotation: int = 0,
@@ -449,7 +454,7 @@ class VideoStreamer:
         self._width = width
         self._height = height
         self._fps = fps if fps > 0 else 30.0
-        self._output_path = output_path
+        self._local_path = local_path
         self._network_sink = network_sink
         self._rotation = rotation
         self._proc: Optional[subprocess.Popen[bytes]] = None
@@ -460,6 +465,9 @@ class VideoStreamer:
     def start(self) -> None:
         cleanup_rpicam_processes()
 
+        if self._local_path is None and self._network_sink is None:
+            raise RuntimeError("VideoStreamer requires at least one output (local recording or network stream).")
+
         rpicam_path = shutil.which("rpicam-vid") or "/usr/bin/rpicam-vid"
         ffmpeg_path = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
         if not Path(str(rpicam_path)).exists():
@@ -467,7 +475,8 @@ class VideoStreamer:
         if not Path(str(ffmpeg_path)).exists():
             raise FileNotFoundError("ffmpeg not found; install ffmpeg package")
 
-        self._output_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._local_path is not None:
+            self._local_path.parent.mkdir(parents=True, exist_ok=True)
 
         fps_rounded = max(1, int(round(self._fps)))
         base_cmd = (
@@ -482,16 +491,22 @@ class VideoStreamer:
             "-thread_queue_size 512 -f h264 -i - -c copy -f mpegts "
         )
 
-        local_cmd = f"{ffmpeg_prefix}{shlex.quote(str(self._output_path))}"
+        local_cmd: Optional[str] = None
+        if self._local_path is not None:
+            local_cmd = f"{ffmpeg_prefix}{shlex.quote(str(self._local_path))}"
         network_cmd: Optional[str] = None
         if self._network_sink:
             host, port = self._network_sink
             network_cmd = f'{ffmpeg_prefix}"udp://{host}:{port}?pkt_size=1316&reuse=1"'
 
-        if network_cmd is not None:
+        if local_cmd and network_cmd:
             pipeline = f"{base_cmd}| tee >({local_cmd}) >({network_cmd}) > /dev/null"
-        else:
+        elif local_cmd:
             pipeline = f"{base_cmd}| {local_cmd}"
+        elif network_cmd:
+            pipeline = f"{base_cmd}| {network_cmd}"
+        else:
+            raise RuntimeError("No video outputs configured for pipeline.")
 
         LOGGER.info("Starting H264 pipeline: %s", pipeline)
         self._proc = subprocess.Popen(
@@ -835,7 +850,12 @@ def run(args: argparse.Namespace) -> None:
         )
 
     telemetry = TelemetrySampler(args.msp_port, args.msp_baud, args.msp_timeout)
-    recorder = LocalRecorder(args.output_dir, session_slug)
+    recorder = LocalRecorder(
+        args.output_dir,
+        session_slug,
+        video_filename="video.ts" if args.save_video else None,
+    )
+    local_video_path = recorder.video_path if args.save_video else None
 
     udp_sink: Optional[Tuple[str, int]] = None
     if not args.no_stream:
@@ -843,11 +863,18 @@ def run(args: argparse.Namespace) -> None:
             raise RuntimeError("H264 streaming currently supports UDP only.")
         udp_sink = (video_host, args.video_port)
 
+    if local_video_path is None and udp_sink is None:
+        telemetry.close()
+        recorder.close()
+        raise RuntimeError(
+            "Video pipeline requires at least one output. Enable --save-video or disable --no-stream."
+        )
+
     streamer = VideoStreamer(
         width,
         height,
         fps,
-        recorder.video_path,
+        local_video_path,
         network_sink=udp_sink,
         rotation=args.rotation,
     )
@@ -871,8 +898,12 @@ def run(args: argparse.Namespace) -> None:
         "target_port": None if args.no_stream else args.target_port,
         "session_dir": str(recorder.session_dir),
         "artifacts": {
-            "video": recorder.video_path.name,
+            "video": recorder.video_path.name if recorder.video_path else None,
             "telemetry": recorder.telemetry_path.name,
+        },
+        "local_video": {
+            "enabled": bool(recorder.video_path),
+            "path": recorder.video_path.name if recorder.video_path else None,
         },
         "video_stream": {
             "enabled": udp_sink is not None,
