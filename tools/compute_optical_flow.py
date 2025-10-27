@@ -276,6 +276,100 @@ def normalize_flow_method(method: str) -> str:
     raise ValueError(f"Unsupported flow method '{method}'.")
 
 
+def _attitude_to_rotation_matrix(attitude: Dict[str, float]) -> Optional[np.ndarray]:
+    try:
+        roll_deg = float(attitude.get("roll")) if "roll" in attitude else None
+        pitch_deg = float(attitude.get("pitch")) if "pitch" in attitude else None
+        yaw_deg = float(attitude.get("yaw")) if "yaw" in attitude else None
+    except (TypeError, ValueError):
+        return None
+    if roll_deg is None or pitch_deg is None or yaw_deg is None:
+        return None
+    if not all(math.isfinite(angle) for angle in (roll_deg, pitch_deg, yaw_deg)):
+        return None
+    roll = math.radians(roll_deg)
+    pitch = math.radians(pitch_deg)
+    yaw = math.radians(yaw_deg)
+
+    sr, cr = math.sin(roll), math.cos(roll)
+    sp, cp = math.sin(pitch), math.cos(pitch)
+    sy, cy = math.sin(yaw), math.cos(yaw)
+
+    # Rotation matrix from camera/body frame to world (ZYX intrinsic yaw-pitch-roll).
+    r_z = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    r_y = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    r_x = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    return r_z @ r_y @ r_x
+
+
+class RotationFlowPredictor:
+    def __init__(self, width: int, height: int, fov_h_deg: float, fov_v_deg: float) -> None:
+        self.width = int(width)
+        self.height = int(height)
+        self.fx, self.fy, self.cx, self.cy = self._compute_intrinsics(fov_h_deg, fov_v_deg)
+        self._dirs: Optional[np.ndarray] = None
+        self._x_px: Optional[np.ndarray] = None
+        self._y_px: Optional[np.ndarray] = None
+
+    def _compute_intrinsics(self, fov_h_deg: float, fov_v_deg: float) -> Tuple[float, float, float, float]:
+        fov_h_rad = math.radians(max(1e-6, float(fov_h_deg)))
+        fov_v_rad = math.radians(max(1e-6, float(fov_v_deg)))
+        fx = (self.width / 2.0) / math.tan(fov_h_rad / 2.0)
+        fy = (self.height / 2.0) / math.tan(fov_v_rad / 2.0)
+        cx = (self.width - 1) / 2.0
+        cy = (self.height - 1) / 2.0
+        return float(fx), float(fy), float(cx), float(cy)
+
+    def _ensure_geometry(self) -> None:
+        if self._dirs is not None:
+            return
+        xs = np.linspace(0.0, float(self.width - 1), self.width, dtype=np.float32)
+        ys = np.linspace(0.0, float(self.height - 1), self.height, dtype=np.float32)
+        x_px, y_px = np.meshgrid(xs, ys)
+        x_norm = (x_px - self.cx) / max(self.fx, 1e-6)
+        y_norm = (y_px - self.cy) / max(self.fy, 1e-6)
+        ones = np.ones_like(x_norm, dtype=np.float32)
+        self._dirs = np.stack((x_norm, y_norm, ones), axis=-1).astype(np.float32)
+        self._x_px = x_px
+        self._y_px = y_px
+
+    def predict_dense(self, rotation_delta: np.ndarray) -> np.ndarray:
+        self._ensure_geometry()
+        assert self._dirs is not None and self._x_px is not None and self._y_px is not None
+        delta = rotation_delta.astype(np.float32, copy=False)
+        dirs = self._dirs.reshape(-1, 3)
+        rotated = dirs @ delta.T
+        rotated = rotated.reshape(self.height, self.width, 3)
+        z = rotated[..., 2]
+        z = np.where(np.abs(z) < 1e-6, np.sign(z) * 1e-6 + (z == 0.0) * 1e-6, z)
+        x_curr = (rotated[..., 0] / z) * self.fx + self.cx
+        y_curr = (rotated[..., 1] / z) * self.fy + self.cy
+        flow = np.empty((self.height, self.width, 2), dtype=np.float32)
+        flow[..., 0] = x_curr.astype(np.float32) - self._x_px
+        flow[..., 1] = y_curr.astype(np.float32) - self._y_px
+        return flow
+
+    def predict_sparse(self, points: np.ndarray, rotation_delta: np.ndarray) -> np.ndarray:
+        if points.size == 0:
+            return np.zeros((0, 2), dtype=np.float32)
+        pts = points.astype(np.float32, copy=False)
+        x = pts[:, 0]
+        y = pts[:, 1]
+        x_norm = (x - self.cx) / max(self.fx, 1e-6)
+        y_norm = (y - self.cy) / max(self.fy, 1e-6)
+        delta = rotation_delta.astype(np.float32, copy=False)
+        dirs = np.stack((x_norm, y_norm, np.ones_like(x_norm)), axis=-1)
+        rotated = dirs @ delta.T
+        z = rotated[:, 2]
+        z = np.where(np.abs(z) < 1e-6, np.sign(z) * 1e-6 + (z == 0.0) * 1e-6, z)
+        x_curr = (rotated[:, 0] / z) * self.fx + self.cx
+        y_curr = (rotated[:, 1] / z) * self.fy + self.cy
+        flow = np.empty((len(points), 2), dtype=np.float32)
+        flow[:, 0] = x_curr.astype(np.float32) - x.astype(np.float32)
+        flow[:, 1] = y_curr.astype(np.float32) - y.astype(np.float32)
+        return flow
+
+
 @dataclass
 class FlowComputation:
     dense: Optional[np.ndarray]
@@ -404,43 +498,79 @@ def draw_flow_grid(
     fov_h_deg: float,
     fov_v_deg: float,
     tilt_deg: float,
+    frame_rate: float,
 ) -> float:
     h, w = frame.shape[:2]
     height_m = max(height_m, 0.1)
     meters_per_px_x = 2 * height_m * math.tan(math.radians(fov_h_deg / 2)) / w
     meters_per_px_y = 2 * height_m * math.tan(math.radians(fov_v_deg / 2)) / h
+    frame_rate = max(frame_rate, 1e-6)
     tilt_factor = math.cos(math.radians(tilt_deg))
     total_speed = 0.0
     count = 0
-    for y in range(0, h, grid):
-        for x in range(0, w, grid):
-            y1 = min(y + grid, h)
-            x1 = min(x + grid, w)
-            block = flow[y:y1, x:x1]
+    grid_cells = max(1, int(grid))
+    step_y = h / grid_cells
+    step_x = w / grid_cells
+
+    overlay = frame.copy()
+    max_speed = 5.0  # m/s reference for colour scaling
+    labels: list[Tuple[int, int, float]] = []
+
+    for row in range(grid_cells):
+        y0 = int(round(row * step_y))
+        y1 = h if row == grid_cells - 1 else int(round((row + 1) * step_y))
+        if y1 <= y0:
+            continue
+        for col in range(grid_cells):
+            x0 = int(round(col * step_x))
+            x1 = w if col == grid_cells - 1 else int(round((col + 1) * step_x))
+            if x1 <= x0:
+                continue
+
+            block = flow[y0:y1, x0:x1]
             if block.size == 0:
                 continue
+
             vx = float(np.mean(block[..., 0]))
             vy = float(np.mean(block[..., 1]))
 
-            ground_vx = vx * meters_per_px_x
-            ground_vy = vy * meters_per_px_y * tilt_factor
+            ground_vx = vx * meters_per_px_x * frame_rate
+            ground_vy = vy * meters_per_px_y * tilt_factor * frame_rate
             ground_speed = math.hypot(ground_vx, ground_vy)
             total_speed += ground_speed
             count += 1
 
-            cx = x + (x1 - x) // 2
-            cy = y + (y1 - y) // 2
-            end_x = int(cx + vx * 4)
-            end_y = int(cy + vy * 4)
-
-            max_speed = 5.0  # m/s
             norm = min(1.0, ground_speed / max_speed)
-            b = int(70)
-            g = int(150 - norm * 80)
-            r = int(80 + norm * 100)
-            color = (b, g, r)
-            cv2.rectangle(frame, (x, y), (x1, y1), color, 1)
-            cv2.arrowedLine(frame, (cx, cy), (end_x, end_y), color, 1, tipLength=0.3)
+            # Map low speeds to green and high speeds to red.
+            color = (0, int(round((1.0 - norm) * 255)), int(round(norm * 255)))
+            cv2.rectangle(overlay, (x0, y0), (x1, y1), color, thickness=cv2.FILLED)
+            xc = int(round((x0 + x1) * 0.5))
+            yc = int(round((y0 + y1) * 0.5))
+            labels.append((xc, yc, ground_speed))
+
+    blend_alpha = 0.4
+    cv2.addWeighted(overlay, blend_alpha, frame, 1.0 - blend_alpha, 0, frame)
+
+    grid_line_color = (50, 50, 50)
+    y_lines = sorted(set(int(round(i * step_y)) for i in range(1, grid_cells)))
+    x_lines = sorted(set(int(round(i * step_x)) for i in range(1, grid_cells)))
+    for y in y_lines:
+        if 0 < y < h:
+            cv2.line(frame, (0, y), (w, y), grid_line_color, 1)
+    for x in x_lines:
+        if 0 < x < w:
+            cv2.line(frame, (x, 0), (x, h), grid_line_color, 1)
+    for xc, yc, speed in labels:
+        cv2.putText(
+            frame,
+            f"{speed:4.1f}",
+            (max(0, xc - 18), max(12, yc + 5)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
 
     return total_speed / max(count, 1)
 
@@ -453,11 +583,13 @@ def draw_sparse_flow(
     fov_h_deg: float,
     fov_v_deg: float,
     tilt_deg: float,
+    frame_rate: float,
 ) -> float:
     h, w = frame.shape[:2]
     height_m = max(height_m, 0.1)
     meters_per_px_x = 2 * height_m * math.tan(math.radians(fov_h_deg / 2)) / w
     meters_per_px_y = 2 * height_m * math.tan(math.radians(fov_v_deg / 2)) / h
+    frame_rate = max(frame_rate, 1e-6)
     tilt_factor = math.cos(math.radians(tilt_deg))
 
     total_speed = 0.0
@@ -468,8 +600,8 @@ def draw_sparse_flow(
         vx = x1 - x0
         vy = y1 - y0
 
-        ground_vx = vx * meters_per_px_x
-        ground_vy = vy * meters_per_px_y * tilt_factor
+        ground_vx = vx * meters_per_px_x * frame_rate
+        ground_vy = vy * meters_per_px_y * tilt_factor * frame_rate
         ground_speed = math.hypot(ground_vx, ground_vy)
         total_speed += ground_speed
         count += 1
@@ -547,7 +679,56 @@ class CudaFarneback:
         self._config: Dict[str, Any] = DEFAULT_FARNEBACK_PARAMS.copy()
         if params:
             self._config.update(params)
-        self._farneback = cv2.cuda_FarnebackOpticalFlow_create(**self._config)
+        self._farneback = self._create_cuda_flow()
+
+    def _flow_kwargs(self) -> Dict[str, Any]:
+        cfg = self._config
+        return {
+            "numLevels": int(cfg.get("numLevels", 5)),
+            "pyrScale": float(cfg.get("pyrScale", 0.5)),
+            "fastPyramids": bool(cfg.get("fastPyramids", False)),
+            "winSize": int(cfg.get("winSize", 15)),
+            "numIters": int(cfg.get("numIters", 3)),
+            "polyN": int(cfg.get("polyN", 5)),
+            "polySigma": float(cfg.get("polySigma", 1.1)),
+            "flags": int(cfg.get("flags", 0)),
+        }
+
+    def _create_cuda_flow(self):
+        kwargs = self._flow_kwargs()
+        factories = []
+        # Prefer module-style attributes first (OpenCV >= 4.5.5)
+        if hasattr(cv2.cuda, "FarnebackOpticalFlow") and hasattr(cv2.cuda.FarnebackOpticalFlow, "create"):
+            factories.append(cv2.cuda.FarnebackOpticalFlow.create)
+        if hasattr(cv2, "cuda_FarnebackOpticalFlow") and hasattr(cv2.cuda_FarnebackOpticalFlow, "create"):
+            factories.append(cv2.cuda_FarnebackOpticalFlow.create)
+        if hasattr(cv2.cuda, "FarnebackOpticalFlow_create"):
+            factories.append(cv2.cuda.FarnebackOpticalFlow_create)
+        if hasattr(cv2, "cuda_FarnebackOpticalFlow_create"):
+            factories.append(cv2.cuda_FarnebackOpticalFlow_create)
+
+        last_exc: Optional[Exception] = None
+        for factory in factories:
+            try:
+                try:
+                    return factory(**kwargs)
+                except TypeError:
+                    return factory(
+                        kwargs["numLevels"],
+                        kwargs["pyrScale"],
+                        kwargs["fastPyramids"],
+                        kwargs["winSize"],
+                        kwargs["numIters"],
+                        kwargs["polyN"],
+                        kwargs["polySigma"],
+                        kwargs["flags"],
+                    )
+            except Exception as exc:
+                last_exc = exc
+        message = "OpenCV CUDA Farneback factory is unavailable or incompatible with provided parameters."
+        if last_exc is not None:
+            raise RuntimeError(message) from last_exc
+        raise RuntimeError(message)
 
     def compute(self, gray_cpu: np.ndarray) -> FlowComputation:
         current_gpu = cv2.cuda_GpuMat()
@@ -769,6 +950,8 @@ def process_session(
     if processed_height <= 0 or processed_width <= 0:
         raise RuntimeError("Preprocessed frame has invalid dimensions")
     rotated_width, rotated_height = processed_height, processed_width
+    rotation_predictor = RotationFlowPredictor(processed_width, processed_height, fov_h_deg, fov_v_deg)
+    prev_rotation_matrix: Optional[np.ndarray] = None
 
     effective_output_fps = output_fps if output_fps > 0 else DEFAULT_TARGET_OUTPUT_FPS
     if fps > 0 and effective_output_fps > fps:
@@ -801,6 +984,8 @@ def process_session(
     flow_frames = 0
     flow_time_total = 0.0
     next_output_time = 0.0
+    last_progress_time = time.perf_counter()
+    progress_interval = 5.0  # seconds
 
     def describe_preprocessor() -> Dict[str, Any]:
         if preprocessor is None:
@@ -817,7 +1002,8 @@ def process_session(
     preprocessor_info = describe_preprocessor()
 
     def process_frame(frame_index: int, frame_bgr: np.ndarray, preprocessed_override: Optional[np.ndarray] = None) -> bool:
-        nonlocal processed_frames, flow_frames, flow_time_total, next_output_time
+        nonlocal processed_frames, flow_frames, flow_time_total, next_output_time, last_progress_time
+        nonlocal prev_rotation_matrix
 
         frame_time_sec = frame_index / fps if fps > 0 else (processed_frames / max(effective_output_fps, 1.0))
         if effective_output_fps > 0 and frame_time_sec + 1e-9 < next_output_time:
@@ -837,10 +1023,19 @@ def process_session(
         frame_time = start_time + frame_time_sec
         telemetry_sample = timeline.sample_at(frame_time)
         height_m = telemetry_sample.height_over_ground_m or telemetry_sample.altitude_m or 1.0
+        rotation_matrix = _attitude_to_rotation_matrix(telemetry_sample.attitude)
+        rotation_delta: Optional[np.ndarray] = None
+        if rotation_matrix is not None and prev_rotation_matrix is not None:
+            rotation_delta = prev_rotation_matrix.T @ rotation_matrix
+            if np.allclose(rotation_delta, np.eye(3), atol=1e-6):
+                rotation_delta = None
 
         frame_vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         avg_speed = 0.0
         if flow_result.dense is not None:
+            if rotation_delta is not None:
+                rotation_flow = rotation_predictor.predict_dense(rotation_delta)
+                flow_result.dense -= rotation_flow
             avg_speed = draw_flow_grid(
                 frame_vis,
                 flow_result.dense,
@@ -849,8 +1044,14 @@ def process_session(
                 fov_h_deg=fov_h_deg,
                 fov_v_deg=fov_v_deg,
                 tilt_deg=tilt_deg,
+                frame_rate=fps,
             )
         elif flow_result.sparse_prev is not None and flow_result.sparse_next is not None:
+            if rotation_delta is not None and len(flow_result.sparse_prev) > 0:
+                rotation_sparse = rotation_predictor.predict_sparse(flow_result.sparse_prev, rotation_delta)
+                displacement = flow_result.sparse_next - flow_result.sparse_prev
+                adjusted = displacement - rotation_sparse
+                flow_result.sparse_next = flow_result.sparse_prev + adjusted
             avg_speed = draw_sparse_flow(
                 frame_vis,
                 flow_result.sparse_prev,
@@ -859,32 +1060,50 @@ def process_session(
                 fov_h_deg=fov_h_deg,
                 fov_v_deg=fov_v_deg,
                 tilt_deg=tilt_deg,
+                frame_rate=fps,
             )
         frame_vis = cv2.convertScaleAbs(frame_vis, alpha=1.25, beta=15)
         frame_vis = cv2.rotate(frame_vis, cv2.ROTATE_90_COUNTERCLOCKWISE)
         annotate(frame_vis, telemetry_sample, processed_frames, avg_speed)
         writer.write(frame_vis)
         processed_frames += 1
+        if rotation_matrix is not None:
+            prev_rotation_matrix = rotation_matrix
         if effective_output_fps > 0:
             next_output_time = processed_frames / effective_output_fps
         else:
             next_output_time = frame_time_sec
+
+        now = time.perf_counter()
+        if now - last_progress_time >= progress_interval:
+            elapsed = now - total_start
+            avg_flow = (flow_time_total / max(flow_frames, 1)) * 1000.0
+            output_rate = processed_frames / max(elapsed, 1e-6)
+            print(
+                f"[{processed_frames:05d}] elapsed {elapsed:6.2f}s | avg flow {avg_flow:5.1f} ms | effective {output_rate:4.1f} fps"
+            )
+            last_progress_time = now
         return True
 
     total_start = time.perf_counter()
-    process_frame(0, first_frame, preprocessed_override=first_processed)
+    interrupted = False
+    try:
+        process_frame(0, first_frame, preprocessed_override=first_processed)
 
-    frame_index = 1
-    while True:
-        ret, frame_bgr = cap.read()
-        if not ret or frame_bgr is None:
-            break
-        input_frames += 1
-        process_frame(frame_index, frame_bgr)
-        frame_index += 1
-
-    cap.release()
-    writer.release()
+        frame_index = 1
+        while True:
+            ret, frame_bgr = cap.read()
+            if not ret or frame_bgr is None:
+                break
+            input_frames += 1
+            process_frame(frame_index, frame_bgr)
+            frame_index += 1
+    except KeyboardInterrupt:
+        interrupted = True
+        print(f"\nProcessing interrupted by user at frame {processed_frames}.")
+    finally:
+        cap.release()
+        writer.release()
 
     total_time = time.perf_counter() - total_start
     avg_flow_ms = (flow_time_total / max(flow_frames, 1)) * 1000.0
@@ -908,6 +1127,7 @@ def process_session(
         "fov_h_deg": float(fov_h_deg),
         "fov_v_deg": float(fov_v_deg),
         "tilt_deg": float(tilt_deg),
+        "interrupted": bool(interrupted),
     }
     return output_video, stats
 
@@ -993,8 +1213,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--grid",
         type=int,
-        default=32,
-        help="Grid cell size in pixels for flow visualisation (default: 32).",
+        default=16,
+        help="Number of grid cells per axis for flow visualisation (default: 16).",
     )
     parser.add_argument(
         "--load-params",
@@ -1066,7 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
 
     flow_params = default_flow_params(flow_method)
     output_fps = DEFAULT_TARGET_OUTPUT_FPS
-    grid = args.grid
+    grid = max(1, int(args.grid))
 
     if params_record:
         flow_config = params_record.get("flow_config", {})
@@ -1108,6 +1328,8 @@ def main(argv: list[str] | None = None) -> int:
                     pass
         preprocess_settings = merge_preprocess_settings(preprocess_settings, params_record.get("preprocessing"))
 
+    grid = max(1, int(grid))
+
     preprocessor = FramePreprocessor(preprocess_settings) if preprocess_settings.is_active() else None
 
     try:
@@ -1137,6 +1359,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Average optical flow time: {stats['flow_avg_ms']:.2f} ms per frame "
         f"({stats['flow_frames']} frames with flow)."
     )
+    if stats.get("interrupted"):
+        print("Warning: processing interrupted by user; output video may be truncated.")
 
     if store_path is not None:
         record = {
