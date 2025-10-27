@@ -1,0 +1,211 @@
+---
+- name: Prep Raspberry Pi Zero 2 W for rpicam + Alacritty + Zsh autosuggestions
+  hosts: raspi_zero2w
+  become: true
+  gather_facts: true
+
+  vars:
+    target_user: "{{ ansible_user | default('pi') }}"
+    zsh_plugins_dir: "/home/{{ target_user }}/.oh-my-zsh/custom/plugins"
+    set_zsh_default: true
+
+  pre_tasks:
+    - name: Assert architecture is aarch64 (ARM64)
+      assert:
+        that:
+          - ansible_architecture in ['aarch64', 'arm64']
+        fail_msg: "This playbook is intended for aarch64 (ARM64) Raspberry Pi OS only."
+
+    - name: Update apt cache (if older than 1 hour)
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+  tasks:
+    - name: Ensure base packages are present
+      apt:
+        name:
+          - git
+          - curl
+          - ca-certificates
+          - apt-transport-https
+        state: present
+
+    - name: Install rpicam apps (libcamera-based Raspberry Pi camera utilities)
+      apt:
+        name:
+          - rpicam-apps         # provides rpicam-vid, rpicam-still, etc.
+          - libcamera-tools     # helpful for debugging/camera info
+        state: present
+
+    # --- UV (Astral) install ------------------------------------------------------
+    - name: Ensure ~/.local/bin exists for {{ target_user }}
+      become: true
+      become_user: "{{ target_user }}"
+      file:
+        path: "/home/{{ target_user }}/.local/bin"
+        state: directory
+        mode: "0755"
+
+    - name: Install uv for {{ target_user }} (idempotent)
+      become: true
+      become_user: "{{ target_user }}"
+      shell: |
+        set -euo pipefail
+        curl -fsSL https://astral.sh/uv/install.sh | sh
+      args:
+        executable: /bin/bash
+        creates: "/home/{{ target_user }}/.local/bin/uv"
+
+    - name: Add ~/.local/bin to PATH in .zshrc (if missing)
+      become: true
+      become_user: "{{ target_user }}"
+      lineinfile:
+        path: "/home/{{ target_user }}/.zshrc"
+        insertafter: EOF
+        line: 'export PATH="$HOME/.local/bin:$PATH"'
+        regexp: '^\s*export\s+PATH="\$HOME/\.local/bin:\$PATH"\s*$'
+
+    - name: Enable uv Zsh completions
+      become: true
+      become_user: "{{ target_user }}"
+      blockinfile:
+        path: "/home/{{ target_user }}/.zshrc"
+        marker: "# {mark} ANSIBLE uv COMPLETIONS"
+        block: |
+          # uv shell completions for zsh
+          if command -v uv >/dev/null 2>&1; then
+            eval "$(uv generate-shell-completion zsh)"
+          fi
+
+    - name: Verify uv installation
+      become: true
+      become_user: "{{ target_user }}"
+      command: "/home/{{ target_user }}/.local/bin/uv --version"
+      register: uv_version
+      changed_when: false
+
+    - name: Show uv version
+      debug:
+        msg: "uv installed: {{ uv_version.stdout | default('NOT FOUND') }}"
+
+    - name: Ensure base CLI tools for a nice TTY shell
+      apt:
+        name:
+          - zsh
+          - zsh-autosuggestions
+          - zsh-syntax-highlighting
+          - zoxide
+          - fzf
+          - ripgrep
+          - eza
+          - bat
+          - vim
+          - less
+          - locales
+        state: present
+        update_cache: true
+
+    - name: Install Oh My Zsh (for convenient plugin management)
+      become_user: "{{ target_user }}"
+      environment:
+        RUNZSH: "no"
+      shell: |
+        set -e
+        if [ ! -d "$HOME/.oh-my-zsh" ]; then
+          CHSH=no KEEP_ZSHRC=yes \
+          sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
+        fi
+      args:
+        executable: /bin/bash
+
+    - name: Enable zoxide in Zsh (provides `z` and `zi`)
+      become_user: "{{ target_user }}"
+      blockinfile:
+        path: "/home/{{ target_user }}/.zshrc"
+        marker: "# {mark} ANSIBLE zoxide INIT"
+        block: |
+          # zoxide: smarter cd (adds `z` and `zi`)
+          eval "$(zoxide init zsh)"
+
+
+    - name: Ensure Zsh plugins are enabled in .zshrc
+      become_user: "{{ target_user }}"
+      lineinfile:
+        path: "/home/{{ target_user }}/.zshrc"
+        regexp: '^plugins='
+        line: 'plugins=(git zsh-autosuggestions zsh-syntax-highlighting z)'
+        create: yes
+      notify: Reload zshrc note
+
+    - name: Ensure Zsh is the default shell (optional)
+      user:
+        name: "{{ target_user }}"
+        shell: /usr/bin/zsh
+      when: set_zsh_default
+
+    - name: Create an Alacritty config directory
+      file:
+        path: "/home/{{ target_user }}/.config/alacritty"
+        state: directory
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+        mode: "0755"
+
+    - name: Drop a minimal Alacritty config (works out-of-the-box)
+      copy:
+        dest: "/home/{{ target_user }}/.config/alacritty/alacritty.yml"
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+        mode: "0644"
+        content: |
+          window:
+            dynamic_title: true
+          # Use Zsh (with autosuggestions) inside Alacritty
+          shell:
+            program: /usr/bin/zsh
+          font:
+            size: 10.5
+          scrolling:
+            history: 10000
+
+    - name: Install terminal fonts (mono + emoji + CJK)
+      apt:
+        name:
+          - fonts-dejavu-core
+          - fonts-jetbrains-mono
+          - fonts-noto-mono
+          - fonts-noto-color-emoji
+          - fonts-noto-cjk
+        state: present
+
+    - name: Ensure Alacritty font config exists and uses JetBrains Mono
+      become_user: "{{ target_user }}"
+      copy:
+        dest: "/home/{{ target_user }}/.config/alacritty/alacritty.yml"
+        mode: "0644"
+        content: |
+          window:
+            dynamic_title: true
+          shell:
+            program: /usr/bin/zsh
+          font:
+            normal:
+              family: JetBrains Mono
+            size: 11
+          scrolling:
+            history: 10000
+    - name: Verify rpicam tools are available
+      command: which rpicam-vid
+      register: rpicam_vid_path
+      changed_when: false
+
+    - name: Show rpicam-vid path
+      debug:
+        msg: "rpicam-vid found at: {{ rpicam_vid_path.stdout | default('NOT FOUND') }}"
+
+  handlers:
+    - name: Reload zshrc note
+      debug:
+        msg: "Zsh config updated. New shells will pick up autosuggestions."
+
