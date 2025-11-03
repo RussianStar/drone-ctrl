@@ -66,6 +66,9 @@ class CameraStream:
         if not self.config.gstreamer_pipeline:
             self._capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             self._capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            if getattr(self.config, "fps", None):
+                if not self._capture.set(cv2.CAP_PROP_FPS, float(self.config.fps)):
+                    print(f"[camera] failed to set fps to {self.config.fps}", file=sys.stderr)
         self._apply_property_bool(cv2.CAP_PROP_AUTO_EXPOSURE, self.config.auto_exposure, "auto_exposure")
         self._apply_property_float(cv2.CAP_PROP_EXPOSURE, self.config.exposure, "exposure")
         self._apply_property_float(cv2.CAP_PROP_GAIN, self.config.gain, "gain")

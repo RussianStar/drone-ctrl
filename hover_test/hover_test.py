@@ -203,6 +203,9 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
             video_recorder = None
 
     stop_event = Event()
+    msp: Optional[MspInterface] = None
+    telemetry_queue = None
+    telemetry_thread: Optional[Thread] = None
 
     def _handle_signal(signum, frame):  # type: ignore[unused-argument]
         stop_event.set()
@@ -224,9 +227,10 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
             event_logger.info("flow_init_failed", error=str(exc))
             print(message, file=sys.stderr)
             print(f"Underlying error: {exc}", file=sys.stderr)
-            msp.close()
             if telemetry_recorder:
                 telemetry_recorder.close()
+            if video_recorder:
+                video_recorder.close()
             event_logger.close()
             return 1
     range_filter = RangefinderFilter(window=5)
@@ -242,7 +246,8 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
             camera_stream = _create_camera_stream(config)
         except Exception as exc:
             event_logger.info("camera_init_failed", error=str(exc))
-            msp.close()
+            if msp is not None:
+                msp.close()
             if telemetry_recorder:
                 telemetry_recorder.close()
             event_logger.close()
@@ -281,7 +286,7 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
     hover_timer_start: Optional[float] = None
     target_altitude = config.hover.target_height_m
     altitude_setpoint = 0.0
-    throttle_cmd = config.hover.hover_throttle_guess
+    throttle_cmd = clamp(config.hover.hover_throttle_guess + 0.05, 0.0, 1.0)
     roll_cmd_deg = 0.0
     pitch_cmd_deg = 0.0
     last_flow_time = time.monotonic()
@@ -292,6 +297,8 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
     sim_altitude = 0.0
     mission_error: Optional[str] = None
     exit_code = 1
+    status_interval = 1.0
+    next_status_time = time.monotonic() + status_interval
 
     try:
         while not stop_event.is_set():
@@ -326,6 +333,11 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
                     state = HoverState.ABORT
                     break
 
+            min_flow_height = config.hover.min_valid_height_m
+            if state in (HoverState.TAKEOFF_RAMP, HoverState.CLIMB):
+                liftoff_floor = max(0.0, config.hover.liftoff_altitude_m * 0.5)
+                min_flow_height = min(min_flow_height, liftoff_floor)
+
             flow_valid = False
             vx_body = 0.0
             vy_body = 0.0
@@ -340,9 +352,15 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
                 vx_body = measurement.vx_body
                 vy_body = measurement.vy_body
                 flow_quality = measurement.quality
-                flow_valid = measurement.valid and flow_quality >= config.hover.flow_quality_min and altitude_m > config.hover.min_valid_height_m
-                if flow_valid:
+                quality_ok = measurement.valid and flow_quality >= config.hover.flow_quality_min
+                altitude_ok = altitude_m >= min_flow_height
+                if quality_ok and not altitude_ok and state == HoverState.TAKEOFF_RAMP:
+                    scale = clamp(altitude_m / max(min_flow_height, 1e-3), 0.0, 1.0)
+                    vx_body *= scale
+                    vy_body *= scale
+                if quality_ok:
                     last_flow_time = now
+                flow_valid = quality_ok and (altitude_ok or state in (HoverState.TAKEOFF_RAMP, HoverState.CLIMB))
 
             if is_dry_run:
                 vx_controller.freeze(True)
@@ -395,7 +413,6 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
                 elif now - start_time > config.hover.hover_time_s * 2:
                     state = HoverState.ABORT
                     _state_change(event_logger, state, reason="liftoff_timeout")
-                # throttle command only; XY kept neutral
             elif state == HoverState.CLIMB:
                 if altitude_m is not None:
                     altitude_setpoint = climb_profile.step_up_to(target_altitude, loop_dt)
@@ -457,6 +474,17 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
             msp.apply_throttle(throttle_norm)
             msp.send()
 
+            status_now = time.monotonic()
+            if status_now >= next_status_time:
+                alt_text = f"{altitude_m:.2f}m" if altitude_m is not None else "--"
+                vx_text = f"{vx_body:.2f}" if flow_valid else "--"
+                vy_text = f"{vy_body:.2f}" if flow_valid else "--"
+                print(
+                    f"[hover-test] ctrl throttle={throttle_norm:.2f} vx={vx_text} m/s vy={vy_text} m/s alt={alt_text}",
+                    flush=True,
+                )
+                next_status_time = status_now + status_interval
+
             if telemetry_recorder:
                 telemetry_recorder.record_control(
                     timestamp=time.time(),
@@ -512,13 +540,14 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
             exit_code = 0
         else:
             event_logger.info("mission_ended", state=state.name, duration=duration, error=mission_error)
-        try:
-            msp.disarm()
-            msp.neutralise()
-            msp.send(force=True)
-        except Exception:
-            pass
-        msp.close()
+        if msp is not None:
+            try:
+                msp.disarm()
+                msp.neutralise()
+                msp.send(force=True)
+            except Exception:
+                pass
+            msp.close()
 
         if camera_stream is not None:
             try:
@@ -526,7 +555,7 @@ def run(argv: Optional[Iterable[str]] = None) -> int:
             except Exception:
                 pass
 
-        if telemetry_queue:
+        if telemetry_thread is not None:
             telemetry_thread.join(timeout=2.0)
 
         if telemetry_recorder:

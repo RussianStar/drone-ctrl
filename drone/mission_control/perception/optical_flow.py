@@ -595,4 +595,19 @@ class OpticalFlowEstimator:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid DIS optical flow preset '{preset}'") from exc
 
-    def _compute_gradient_mask(self, frame: np.ndarray) -> np.ndarra
+    def _compute_gradient_mask(self, frame: np.ndarray) -> np.ndarray:
+        if cv2 is None:
+            raise RuntimeError("opencv-python is required for gradient masking")
+        if frame.ndim != 2:
+            raise ValueError("Gradient masking expects a single-channel frame")
+
+        frame_f32 = np.ascontiguousarray(frame, dtype=np.float32)
+        grad_x = cv2.Sobel(frame_f32, cv2.CV_32F, 1, 0, ksize=3, scale=1.0, delta=0.0)
+        grad_y = cv2.Sobel(frame_f32, cv2.CV_32F, 0, 1, ksize=3, scale=1.0, delta=0.0)
+        magnitude = cv2.magnitude(grad_x, grad_y)
+        magnitude = cv2.GaussianBlur(magnitude, ksize=(0, 0), sigmaX=1.0, sigmaY=0.0)
+
+        threshold = float(max(0.0, self.params.gradient_threshold))
+        if threshold <= 0.0:
+            return np.ones_like(frame, dtype=bool)
+        return magnitude >= threshold
