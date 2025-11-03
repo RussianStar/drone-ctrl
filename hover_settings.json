@@ -1,0 +1,12 @@
+{
+  "height_cm": 100.0,
+  "hold_seconds": 30.0,
+  "spool_ramp_seconds": 3.0,
+  "landing_ramp_seconds": 6.0,
+  "liftoff_timeout_seconds": 15.0,
+  "max_hover_seconds": 65.0,
+  "ground_proximity_max_cm": 45.0,
+  "max_valid_distance_mm": 4500.0,
+  "min_valid_distance_mm": 25.0,
+  "ground_baseline_margin_cm": 2.0
+}

@@ -1,0 +1,69 @@
+hover:
+  target_height_m: 0.8
+  hover_time_s: 10.0
+  climb_rate_mps: 0.4
+  descent_rate_mps: 0.25
+  hover_throttle_guess: 0.45
+  liftoff_altitude_m: 0.15
+  landing_altitude_m: 0.12
+  touchdown_altitude_m: 0.04
+  loop_hz: 100.0
+  angle_limit_deg: 25.0
+  roll_max_deg: 8.0
+  pitch_max_deg: 8.0
+  yaw_norm: 0.0
+  kp_v: 4.0
+  ki_v: 0.8
+  kp_z: 0.8
+  ki_z: 0.25
+  velocity_integral_limit: 12.0
+  altitude_integral_limit: 0.4
+  throttle_rate_limit: 0.015
+  attitude_rate_limit: 0.02
+  flow_quality_min: 0.3
+  min_valid_height_m: 0.18
+rc:
+  map:
+    roll: 1
+    pitch: 2
+    throttle: 3
+    yaw: 4
+    aux_arm: 5
+    aux_angle: 6
+  neutral_us: 1500
+  span_us: 500
+  throttle_min_us: 1000
+  throttle_max_us: 2000
+  aux_high_us: 2000
+  aux_low_us: 1000
+camera:
+  source: 0
+  resolution: [640, 480]
+  fps: 60.0
+  backend: null
+  gstreamer_pipeline: null
+flow:
+  provider: farneback_default
+  overrides: {}
+logging:
+  root: ./hover_logs
+  telemetry_db: telemetry.sqlite
+  events_file: events.jsonl
+  frames_dir: frames
+  copy_config: true
+  flush_every: 25
+  video_quality: 92
+msp:
+  port: /dev/serial0
+  baud: 115200
+  control_channels: 8
+  control_rate_hz: 100.0
+  poll:
+    attitude_hz: 50.0
+    altitude_hz: 25.0
+    rangefinder_hz: 50.0
+    raw_imu_hz: 100.0
+fail_safe:
+  rangefinder_timeout_s: 0.4
+  flow_timeout_s: 0.5
+  telemetry_timeout_s: 0.6

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -23,6 +23,7 @@ except Exception:  # pragma: no cover - optional dependency
 
 @dataclass(frozen=True)
 class OpticalFlowParameters:
+    method: str = "farneback"
     fov_deg: float = 160.0
     mount_tilt_deg: float = 45.0
     quality_threshold: float = 0.35
@@ -45,6 +46,28 @@ class OpticalFlowParameters:
     roi_bottom_fraction: float = 0.66
     roi_margin_px: int = 8
     roi_static_mask: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    lk_max_corners: int = 800
+    lk_quality_level: float = 0.01
+    lk_min_distance: float = 7.0
+    lk_block_size: int = 7
+    lk_use_harris_detector: bool = False
+    lk_harris_k: float = 0.04
+    lk_win_size: int = 21
+    lk_max_level: int = 3
+    lk_criteria_count: int = 30
+    lk_criteria_eps: float = 0.01
+    lk_max_error: float = 12.0
+    dis_preset: str = "medium"
+    dis_use_spatial_propagation: bool = True
+    dis_patch_size: int = 8
+    dis_patch_stride: int = 4
+    dis_gradient_descent_iterations: int = 25
+    dis_finest_scale: int = 2
+    dis_var_iterations: int = 5
+    dis_var_alpha: float = 18.0
+    dis_var_delta: float = 0.08
+    dis_var_gamma: float = 15.0
+    dis_use_mean_normalization: bool = True
 
     def with_updates(self, **overrides) -> "OpticalFlowParameters":
         return replace(self, **overrides)
@@ -65,7 +88,7 @@ class OpticalFlowResult:
 
 
 class OpticalFlowEstimator:
-    """Lucas–Kanade / Farneback style optical flow with geometry handling."""
+    """Lucas–Kanade / Farneback / DIS optical flow with geometry handling."""
 
     def __init__(self, params: OpticalFlowParameters | None = None) -> None:
         self.params = params or OpticalFlowParameters()
@@ -84,6 +107,8 @@ class OpticalFlowEstimator:
         self._roi_mask: Optional[np.ndarray] = None
         self._ema_velocity = np.zeros(2, dtype=np.float64)
         self._ema_initialised = False
+        self._dis_estimator: Optional[Any] = None
+        self._dis_config_signature: Optional[Tuple[Any, ...]] = None
 
     # ------------------------------------------------------------------ public
 
@@ -92,6 +117,8 @@ class OpticalFlowEstimator:
         self._prev_rotation = None
         self._ema_velocity[:] = 0.0
         self._ema_initialised = False
+        self._dis_estimator = None
+        self._dis_config_signature = None
 
     def update_params(self, params: OpticalFlowParameters) -> None:
         self.params = params
@@ -100,6 +127,8 @@ class OpticalFlowEstimator:
         self._focal_px_y = None
         self._roi_mask = None
         self._intrinsics_shape = None
+        self._dis_estimator = None
+        self._dis_config_signature = None
 
     def set_camera_intrinsics(
         self,
@@ -165,7 +194,15 @@ class OpticalFlowEstimator:
                 dt=dt,
             )
 
+        method_raw = (self.params.method or "farneback").strip().lower()
+        method = self._normalise_method_name(method_raw)
+        if method not in {"farneback", "lucas_kanade", "dis"}:
+            raise ValueError(f"Unsupported optical flow method '{self.params.method}'.")
+
         downscale = max(1e-3, min(1.0, float(self.params.downscale)))
+        if method == "lucas_kanade":
+            downscale = 1.0
+
         if not math.isclose(downscale, 1.0):
             prev_small = cv2.resize(prev_gray, None, fx=downscale, fy=downscale, interpolation=cv2.INTER_AREA)
             curr_small = cv2.resize(curr_gray, None, fx=downscale, fy=downscale, interpolation=cv2.INTER_AREA)
@@ -173,25 +210,49 @@ class OpticalFlowEstimator:
             prev_small = prev_gray
             curr_small = curr_gray
 
-        flow = self._calc_flow(prev_small, curr_small)
-
-        if not math.isclose(downscale, 1.0):
-            flow = cv2.resize(flow, (prev_gray.shape[1], prev_gray.shape[0]), interpolation=cv2.INTER_LINEAR)
-            flow /= downscale
-
         roi_mask = self._get_roi_mask(prev_gray.shape)
         mask = roi_mask
         if self.params.gradient_threshold > 0 and cv2 is not None:
             gradient_mask = self._compute_gradient_mask(prev_gray)
             mask = gradient_mask if mask is None else (gradient_mask & mask)
 
+        flow_dense: Optional[np.ndarray] = None
+        vectors: np.ndarray
+        total_points: int
+
+        if method == "farneback":
+            flow_dense = self._calc_farneback_flow(prev_small, curr_small)
+            if not math.isclose(downscale, 1.0):
+                flow_dense = cv2.resize(
+                    flow_dense, (prev_gray.shape[1], prev_gray.shape[0]), interpolation=cv2.INTER_LINEAR
+                )
+                flow_dense /= downscale
+            vectors, total_points = self._extract_dense_vectors(flow_dense, mask)
+        elif method == "dis":
+            flow_dense = self._calc_dis_flow(prev_small, curr_small)
+            if not math.isclose(downscale, 1.0):
+                flow_dense = cv2.resize(
+                    flow_dense, (prev_gray.shape[1], prev_gray.shape[0]), interpolation=cv2.INTER_LINEAR
+                )
+                flow_dense /= downscale
+            vectors, total_points = self._extract_dense_vectors(flow_dense, mask)
+        else:
+            points, sparse_vectors, total_candidates = self._calc_lucas_kanade_flow(prev_gray, curr_gray, mask)
+            vectors, total_points = self._filter_sparse_vectors(
+                points,
+                sparse_vectors,
+                mask,
+                prev_gray.shape,
+                total_candidates,
+            )
+
         (
             mean_flow,
             quality,
             points_used,
             inlier_ratio,
-            selected_flow,
-        ) = self._summarise_flow(flow, mask)
+            _selected_vectors,
+        ) = self._summarise_vectors(vectors, total_points)
 
         self._prev_gray = gray
         self._prev_rotation = rotation_matrix
@@ -216,8 +277,8 @@ class OpticalFlowEstimator:
 
         divergence = 0.0
         shear = 0.0
-        if self.params.enable_divergence_metrics and cv2 is not None:
-            divergence, shear = self._flow_field_metrics(flow, mask)
+        if flow_dense is not None and self.params.enable_divergence_metrics and cv2 is not None:
+            divergence, shear = self._flow_field_metrics(flow_dense, mask)
 
         return OpticalFlowResult(
             vx_body,
@@ -233,6 +294,20 @@ class OpticalFlowEstimator:
         )
 
     # -------------------------------------------------------------- internals
+    def _normalise_method_name(self, method: str) -> str:
+        normalised = method.replace("-", "_").replace(" ", "_")
+        aliases: Dict[str, str] = {
+            "lk": "lucas_kanade",
+            "lucas_kanade": "lucas_kanade",
+            "lucas_kanarde": "lucas_kanade",
+            "lucaskanade": "lucas_kanade",
+            "kanade": "lucas_kanade",
+            "kanarde": "lucas_kanade",
+            "disflow": "dis",
+            "dis_optical_flow": "dis",
+            "dis-optical-flow": "dis",
+        }
+        return aliases.get(normalised, normalised)
 
     def _ensure_gray(self, frame: np.ndarray) -> np.ndarray:
         if frame.ndim == 2:
@@ -323,7 +398,7 @@ class OpticalFlowEstimator:
         )
         return warped, True
 
-    def _calc_flow(self, prev: np.ndarray, curr: np.ndarray) -> np.ndarray:
+    def _calc_farneback_flow(self, prev: np.ndarray, curr: np.ndarray) -> np.ndarray:
         if cv2 is None:
             raise RuntimeError("opencv-python is required for optical flow estimation")
         flow = cv2.calcOpticalFlowFarneback(
@@ -340,198 +415,184 @@ class OpticalFlowEstimator:
         )
         return flow
 
-    def _compute_gradient_mask(self, frame: np.ndarray) -> np.ndarray:
-        if cv2 is None:
-            return np.ones_like(frame, dtype=bool)
-        grad_x = cv2.Sobel(frame, cv2.CV_32F, 1, 0, ksize=3)
-        grad_y = cv2.Sobel(frame, cv2.CV_32F, 0, 1, ksize=3)
-        magnitude = cv2.magnitude(grad_x, grad_y)
-        return magnitude > float(self.params.gradient_threshold)
-
-    def _summarise_flow(
+    def _calc_lucas_kanade_flow(
         self,
-        flow: np.ndarray,
+        prev: np.ndarray,
+        curr: np.ndarray,
         mask: Optional[np.ndarray],
-    ) -> Tuple[Tuple[float, float], float, int, float, np.ndarray]:
-        h, w, _ = flow.shape
-        if mask is None:
-            total_points = h * w
-            vectors = flow.reshape(-1, 2)
-        else:
-            mask_flat = mask.reshape(-1)
-            total_points = int(mask_flat.sum())
-            vectors = flow.reshape(-1, 2)[mask_flat]
+    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        if cv2 is None:
+            raise RuntimeError("opencv-python is required for optical flow estimation")
 
-        if vectors.size == 0:
-            return (0.0, 0.0), 0.0, 0, 0.0, np.empty((0, 2), dtype=np.float32)
+        mask_bytes = None
+        if mask is not None:
+            mask_bytes = mask.astype(np.uint8) * 255
 
-        magnitudes = np.linalg.norm(vectors, axis=1)
-        selected = np.ones(magnitudes.shape, dtype=bool)
+        max_corners = int(max(1, self.params.lk_max_corners))
+        quality_level = float(self.params.lk_quality_level)
+        min_distance = float(self.params.lk_min_distance)
+        block_size = int(max(1, self.params.lk_block_size))
 
-        q = float(self.params.trimmed_mean_quantile)
-        if 0.0 < q < 0.5 and magnitudes.size > 10:
-            lower = np.quantile(magnitudes, q)
-            upper = np.quantile(magnitudes, 1.0 - q)
-            selected &= (magnitudes >= lower) & (magnitudes <= upper)
+        corners = cv2.goodFeaturesToTrack(
+            prev,
+            maxCorners=max_corners,
+            qualityLevel=quality_level,
+            minDistance=min_distance,
+            blockSize=block_size,
+            useHarrisDetector=bool(self.params.lk_use_harris_detector),
+            k=float(self.params.lk_harris_k),
+            mask=mask_bytes,
+        )
+        if corners is None or len(corners) == 0:
+            empty = np.empty((0, 2), dtype=np.float32)
+            return empty, empty, 0
 
-        vectors = vectors[selected]
-        magnitudes = magnitudes[selected]
+        p0 = np.asarray(corners, dtype=np.float32)
+        p0 = p0.reshape(-1, 1, 2)
 
-        if vectors.size == 0:
-            return (0.0, 0.0), 0.0, 0, 0.0, np.empty((0, 2), dtype=np.float32)
-
-        mean_vector = self._huber_mean(vectors, self.params.huber_delta)
-        quality = float(np.mean(magnitudes > float(self.params.quality_threshold)))
-        points_used = int(vectors.shape[0])
-        inlier_ratio = points_used / max(1, total_points)
-
-        return (
-            (float(mean_vector[0]), float(mean_vector[1])),
-            quality,
-            points_used,
-            float(inlier_ratio),
-            vectors,
+        win = int(max(1, self.params.lk_win_size))
+        if win % 2 == 0:
+            win += 1  # Lucas-Kanade window must be odd
+        criteria = (
+            cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
+            int(max(1, self.params.lk_criteria_count)),
+            float(max(1e-6, self.params.lk_criteria_eps)),
         )
 
-    def _huber_mean(self, vectors: np.ndarray, delta: float) -> np.ndarray:
-        if vectors.size == 0:
-            return np.zeros(2, dtype=float)
-        mean = np.mean(vectors, axis=0)
-        if delta <= 0:
-            return mean
-        for _ in range(3):
-            residuals = vectors - mean
-            norms = np.linalg.norm(residuals, axis=1)
-            weights = np.ones_like(norms)
-            mask = norms > delta
-            weights[mask] = delta / np.maximum(norms[mask], 1e-9)
-            weighted = np.sum(vectors * weights[:, None], axis=0)
-            total_weight = float(np.sum(weights))
-            if total_weight <= 1e-9:
-                break
-            mean = weighted / total_weight
-        return mean
+        p1, status, errors = cv2.calcOpticalFlowPyrLK(
+            prev,
+            curr,
+            p0,
+            None,
+            winSize=(win, win),
+            maxLevel=int(max(0, self.params.lk_max_level)),
+            criteria=criteria,
+        )
 
-    def _flow_to_velocity(
-        self,
-        mean_flow: Tuple[float, float],
-        altitude_m: float,
-        dt: float,
-        shape: Tuple[int, int],
-    ) -> Tuple[float, float]:
-        self._ensure_intrinsics(shape)
-        assert self._focal_px_x is not None and self._focal_px_y is not None
+        if p1 is None or status is None:
+            empty = np.empty((0, 2), dtype=np.float32)
+            return empty, empty, int(p0.shape[0])
 
-        flow_x, flow_y = mean_flow
-        ang_x = flow_x / self._focal_px_x
-        ang_y = flow_y / self._focal_px_y
+        status = status.reshape(-1).astype(bool)
+        p0_flat = p0.reshape(-1, 2)
+        p1_flat = p1.reshape(-1, 2)
 
-        if self.params.enable_ipm_scaling:
-            scale = max(1e-3, math.tan(self._tilt_rad))
-            vx = altitude_m * ang_x / dt
-            vy = altitude_m * (ang_y / max(scale, 1e-6)) / dt
-            return vx, vy
+        if errors is not None:
+            errs = errors.reshape(-1)
+            finite = np.isfinite(errs)
+            status &= finite
+            max_err = float(self.params.lk_max_error)
+            if max_err > 0:
+                status &= errs <= max_err
 
-        vx = altitude_m * ang_x / dt
-        vy = altitude_m * ang_y / dt
-        return vx, vy
+        points_prev = p0_flat[status]
+        points_next = p1_flat[status]
+        vectors = points_next - points_prev
 
-    def _camera_to_body(self, vx_cam: float, vy_cam: float) -> Tuple[float, float]:
-        cos_tilt = math.cos(self._tilt_rad)
-        sin_tilt = math.sin(self._tilt_rad)
-        vx_body_forward = vy_cam * cos_tilt
-        vz_body_down = vy_cam * sin_tilt
-        vy_body_right = vx_cam
-        _ = vz_body_down
-        return vx_body_forward, vy_body_right
+        return points_prev.astype(np.float32, copy=False), vectors.astype(np.float32, copy=False), int(p0.shape[0])
 
-    def _apply_ema(self, vx_body: float, vy_body: float) -> Tuple[float, float]:
-        alpha = float(self.params.ema_alpha)
-        if alpha <= 0:
-            return vx_body, vy_body
-        measured = np.array([vx_body, vy_body], dtype=np.float64)
-        if not self._ema_initialised:
-            self._ema_velocity[:] = measured
-            self._ema_initialised = True
-        else:
-            self._ema_velocity = alpha * measured + (1.0 - alpha) * self._ema_velocity
-        return float(self._ema_velocity[0]), float(self._ema_velocity[1])
-
-    def _flow_field_metrics(
-        self,
-        flow: np.ndarray,
-        mask: Optional[np.ndarray],
-    ) -> Tuple[float, float]:
+    def _calc_dis_flow(self, prev: np.ndarray, curr: np.ndarray) -> np.ndarray:
         if cv2 is None:
-            return 0.0, 0.0
-        fx = cv2.Sobel(flow[..., 0], cv2.CV_32F, 1, 0, ksize=3)
-        fy = cv2.Sobel(flow[..., 1], cv2.CV_32F, 0, 1, ksize=3)
-        divergence = fx + fy
-        shear_xy = cv2.Sobel(flow[..., 0], cv2.CV_32F, 0, 1, ksize=3)
-        shear_yx = cv2.Sobel(flow[..., 1], cv2.CV_32F, 1, 0, ksize=3)
-        shear = shear_xy - shear_yx
-        if mask is not None:
-            valid = mask.astype(bool)
-            div_values = divergence[valid]
-            shear_values = shear[valid]
-        else:
-            div_values = divergence.reshape(-1)
-            shear_values = shear.reshape(-1)
-        if div_values.size == 0:
-            return 0.0, 0.0
-        return float(np.mean(div_values)), float(np.mean(np.abs(shear_values)))
+            raise RuntimeError("opencv-contrib-python is required for DIS optical flow estimation")
+        estimator = self._ensure_dis_estimator()
+        prev_u8 = np.ascontiguousarray(prev, dtype=np.uint8)
+        curr_u8 = np.ascontiguousarray(curr, dtype=np.uint8)
+        flow = estimator.calc(prev_u8, curr_u8, None)
+        return flow
 
-    def _get_roi_mask(self, shape: Tuple[int, int]) -> Optional[np.ndarray]:
-        if not self.params.enable_roi:
-            return None
-        if self.params.roi_static_mask is not None:
-            mask = self.params.roi_static_mask
-            if mask.shape != shape:
-                raise ValueError("Provided ROI mask does not match frame shape")
-            return mask.astype(bool)
+    def _ensure_dis_estimator(self) -> Any:
+        if cv2 is None:
+            raise RuntimeError("opencv-contrib-python is required for DIS optical flow estimation")
+        preset_code = self._resolve_dis_preset(self.params.dis_preset)
+        config_signature = (
+            preset_code,
+            bool(self.params.dis_use_spatial_propagation),
+            int(max(1, self.params.dis_patch_size)),
+            int(max(1, self.params.dis_patch_stride)),
+            int(max(1, self.params.dis_gradient_descent_iterations)),
+            int(max(-1, self.params.dis_finest_scale)),
+            int(max(0, self.params.dis_var_iterations)),
+            float(self.params.dis_var_alpha),
+            float(self.params.dis_var_delta),
+            float(self.params.dis_var_gamma),
+            bool(self.params.dis_use_mean_normalization),
+        )
 
-        if self._roi_mask is not None and self._roi_mask.shape == shape:
-            return self._roi_mask
+        if self._dis_estimator is None or self._dis_config_signature != config_signature:
+            self._dis_estimator = self._create_dis_estimator(preset_code)
+            self._dis_config_signature = None
 
-        height, width = shape
-        mask = np.zeros((height, width), dtype=bool)
-        self._ensure_intrinsics(shape)
-        cy = height / 2.0
-        fy = self._focal_px_y if self._focal_px_y is not None else height / 2.0
-        horizon = int(round(cy - fy * math.tan(self._tilt_rad)))
-        horizon = max(0, min(height - 1, horizon))
-        bottom_start = int(height * (1.0 - float(self.params.roi_bottom_fraction)))
-        y_start = max(horizon + int(self.params.roi_margin_px), bottom_start)
-        y_start = max(0, min(height - 1, y_start))
-        mask[y_start:, :] = True
-        if self.params.roi_margin_px > 0:
-            margin = int(self.params.roi_margin_px)
-            mask[:, :margin] = False
-            mask[:, width - margin :] = False
-        self._roi_mask = mask
-        return mask
+        estimator = self._dis_estimator
+        if estimator is None:  # pragma: no cover - defensive
+            raise RuntimeError("Failed to initialise DIS optical flow estimator")
 
-    def _ensure_intrinsics(self, shape: Tuple[int, int]) -> None:
-        height, width = shape
-        if width <= 0 or height <= 0:
-            raise ValueError("Invalid frame dimensions")
-        if self._camera_matrix is not None and self._intrinsics_shape == shape:
-            fx = self._camera_matrix[0, 0]
-            fy = self._camera_matrix[1, 1]
-            self._focal_px_x = fx
-            self._focal_px_y = fy
-            return
-        if self._focal_px_x is None or self._intrinsics_shape != shape:
-            fov_rad = math.radians(self.params.fov_deg)
-            fx = (width / 2.0) / math.tan(max(1e-6, fov_rad / 2.0))
-            fy = (height / 2.0) / math.tan(max(1e-6, fov_rad / 2.0))
-            self._focal_px_x = fx
-            self._focal_px_y = fy
-            cx = width / 2.0
-            cy = height / 2.0
-            self._camera_matrix = np.array(
-                [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
-                dtype=np.float64,
-            )
-            self._camera_matrix_inv = np.linalg.inv(self._camera_matrix)
-            self._intrinsics_shape = shape
+        self._configure_dis_estimator(estimator, config_signature)
+        self._dis_config_signature = config_signature
+        return estimator
+
+    def _create_dis_estimator(self, preset_code: int) -> Any:
+        if cv2 is None:
+            raise RuntimeError("opencv-contrib-python is required for DIS optical flow estimation")
+        factory = getattr(cv2, "DISOpticalFlow_create", None)
+        if factory is None and hasattr(cv2, "optflow"):
+            factory = getattr(cv2.optflow, "createOptFlow_DIS", None)
+        if factory is None:
+            raise RuntimeError("DIS optical flow factory is unavailable in the installed OpenCV build")
+        return factory(int(preset_code))
+
+    def _configure_dis_estimator(self, estimator: Any, config: Tuple[Any, ...]) -> None:
+        (
+            _preset_code,
+            use_spatial_propagation,
+            patch_size,
+            patch_stride,
+            gradient_iterations,
+            finest_scale,
+            var_iterations,
+            var_alpha,
+            var_delta,
+            var_gamma,
+            use_mean_normalization,
+        ) = config
+
+        if hasattr(estimator, "setUseSpatialPropagation"):
+            estimator.setUseSpatialPropagation(bool(use_spatial_propagation))
+        if hasattr(estimator, "setPatchSize"):
+            estimator.setPatchSize(int(patch_size))
+        if hasattr(estimator, "setPatchStride"):
+            estimator.setPatchStride(int(patch_stride))
+        if hasattr(estimator, "setGradientDescentIterations"):
+            estimator.setGradientDescentIterations(int(gradient_iterations))
+        if hasattr(estimator, "setFinestScale"):
+            estimator.setFinestScale(int(finest_scale))
+        if hasattr(estimator, "setVariationalRefinementIterations"):
+            estimator.setVariationalRefinementIterations(int(var_iterations))
+        if hasattr(estimator, "setVariationalRefinementAlpha"):
+            estimator.setVariationalRefinementAlpha(float(var_alpha))
+        if hasattr(estimator, "setVariationalRefinementDelta"):
+            estimator.setVariationalRefinementDelta(float(var_delta))
+        if hasattr(estimator, "setVariationalRefinementGamma"):
+            estimator.setVariationalRefinementGamma(float(var_gamma))
+        if hasattr(estimator, "setUseMeanNormalization"):
+            estimator.setUseMeanNormalization(bool(use_mean_normalization))
+
+    def _resolve_dis_preset(self, preset: Any) -> int:
+        if cv2 is None:
+            raise RuntimeError("opencv-contrib-python is required for DIS optical flow estimation")
+        if isinstance(preset, str):
+            key = preset.strip().lower()
+            mapping = {
+                "ultrafast": getattr(cv2, "DISOPTICAL_FLOW_PRESET_ULTRAFAST", 0),
+                "fast": getattr(cv2, "DISOPTICAL_FLOW_PRESET_FAST", 1),
+                "medium": getattr(cv2, "DISOPTICAL_FLOW_PRESET_MEDIUM", 2),
+            }
+            try:
+                return int(mapping[key])
+            except KeyError as exc:
+                raise ValueError(f"Unknown DIS optical flow preset '{preset}'") from exc
+        try:
+            return int(preset)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid DIS optical flow preset '{preset}'") from exc
+
+    def _compute_gradient_mask(self, frame: np.ndarray) -> np.ndarra

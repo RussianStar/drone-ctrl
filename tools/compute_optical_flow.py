@@ -24,13 +24,14 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
 
 DEFAULT_TARGET_OUTPUT_FPS = 10.0
+CellLabel = Tuple[int, int, float]
 
 
 @dataclass
@@ -490,6 +491,28 @@ def load_telemetry(path: Path) -> list[TelemetrySample]:
     return samples
 
 
+def compute_ground_mask(
+    height: int,
+    width: int,
+    fov_v_deg: float,
+    tilt_deg: float,
+    pitch_deg: float,
+    margin_deg: float = 1.0,
+) -> Tuple[np.ndarray, int]:
+    if height <= 0 or width <= 0:
+        return np.ones((height, width), dtype=bool), 0
+    cy = (height - 1) / 2.0
+    fy = (height / 2.0) / math.tan(math.radians(max(1e-6, fov_v_deg)) / 2.0)
+    rows = np.arange(height, dtype=np.float64)
+    offsets = np.arctan2(rows - cy, fy)  # radians, positive when pixel is below centre
+    effective_down_rad = math.radians(tilt_deg - pitch_deg)
+    margin_rad = math.radians(margin_deg)
+    valid_rows = effective_down_rad + offsets >= margin_rad
+    mask = np.repeat(valid_rows[:, None], width, axis=1)
+    first_row = int(np.argmax(valid_rows)) if np.any(valid_rows) else height
+    return mask, first_row
+
+
 def draw_flow_grid(
     frame: np.ndarray,
     flow: np.ndarray,
@@ -499,7 +522,9 @@ def draw_flow_grid(
     fov_v_deg: float,
     tilt_deg: float,
     frame_rate: float,
-) -> float:
+    valid_mask: Optional[np.ndarray] = None,
+    border_row: Optional[int] = None,
+) -> Tuple[float, List[CellLabel]]:
     h, w = frame.shape[:2]
     height_m = max(height_m, 0.1)
     meters_per_px_x = 2 * height_m * math.tan(math.radians(fov_h_deg / 2)) / w
@@ -513,8 +538,8 @@ def draw_flow_grid(
     step_x = w / grid_cells
 
     overlay = frame.copy()
-    max_speed = 5.0  # m/s reference for colour scaling
-    labels: list[Tuple[int, int, float]] = []
+    max_speed_cm_s = 500.0  # 5 m/s reference expressed in cm/s
+    labels: List[CellLabel] = []
 
     for row in range(grid_cells):
         y0 = int(round(row * step_y))
@@ -530,23 +555,34 @@ def draw_flow_grid(
             block = flow[y0:y1, x0:x1]
             if block.size == 0:
                 continue
+            if valid_mask is not None:
+                block_mask = valid_mask[y0:y1, x0:x1]
+                if block_mask.size == 0 or not np.any(block_mask):
+                    continue
+                vx = float(np.mean(block[..., 0][block_mask]))
+                vy = float(np.mean(block[..., 1][block_mask]))
+            else:
+                block_mask = None
+                vx = float(np.mean(block[..., 0]))
+                vy = float(np.mean(block[..., 1]))
 
-            vx = float(np.mean(block[..., 0]))
-            vy = float(np.mean(block[..., 1]))
-
-            ground_vx = vx * meters_per_px_x * frame_rate
-            ground_vy = vy * meters_per_px_y * tilt_factor * frame_rate
-            ground_speed = math.hypot(ground_vx, ground_vy)
-            total_speed += ground_speed
+            ground_vx_m_s = vx * meters_per_px_x * frame_rate
+            ground_vy_m_s = vy * meters_per_px_y * tilt_factor * frame_rate
+            ground_speed_cm_s = math.hypot(ground_vx_m_s, ground_vy_m_s) * 100.0
+            total_speed += ground_speed_cm_s
             count += 1
 
-            norm = min(1.0, ground_speed / max_speed)
+            norm = min(1.0, ground_speed_cm_s / max_speed_cm_s)
             # Map low speeds to green and high speeds to red.
             color = (0, int(round((1.0 - norm) * 255)), int(round(norm * 255)))
-            cv2.rectangle(overlay, (x0, y0), (x1, y1), color, thickness=cv2.FILLED)
+            if block_mask is None:
+                cv2.rectangle(overlay, (x0, y0), (x1, y1), color, thickness=cv2.FILLED)
+            else:
+                overlay_block = overlay[y0:y1, x0:x1]
+                overlay_block[block_mask] = color
             xc = int(round((x0 + x1) * 0.5))
             yc = int(round((y0 + y1) * 0.5))
-            labels.append((xc, yc, ground_speed))
+            labels.append((xc, yc, ground_speed_cm_s))
 
     blend_alpha = 0.4
     cv2.addWeighted(overlay, blend_alpha, frame, 1.0 - blend_alpha, 0, frame)
@@ -560,19 +596,9 @@ def draw_flow_grid(
     for x in x_lines:
         if 0 < x < w:
             cv2.line(frame, (x, 0), (x, h), grid_line_color, 1)
-    for xc, yc, speed in labels:
-        cv2.putText(
-            frame,
-            f"{speed:4.1f}",
-            (max(0, xc - 18), max(12, yc + 5)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.4,
-            (255, 255, 255),
-            1,
-            cv2.LINE_AA,
-        )
-
-    return total_speed / max(count, 1)
+    if border_row is not None and 0 <= border_row < h:
+        cv2.rectangle(frame, (0, border_row), (w - 1, h - 1), (255, 255, 255), 1)
+    return total_speed / max(count, 1), labels
 
 
 def draw_sparse_flow(
@@ -600,10 +626,10 @@ def draw_sparse_flow(
         vx = x1 - x0
         vy = y1 - y0
 
-        ground_vx = vx * meters_per_px_x * frame_rate
-        ground_vy = vy * meters_per_px_y * tilt_factor * frame_rate
-        ground_speed = math.hypot(ground_vx, ground_vy)
-        total_speed += ground_speed
+        ground_vx_m_s = vx * meters_per_px_x * frame_rate
+        ground_vy_m_s = vy * meters_per_px_y * tilt_factor * frame_rate
+        ground_speed_cm_s = math.hypot(ground_vx_m_s, ground_vy_m_s) * 100.0
+        total_speed += ground_speed_cm_s
         count += 1
 
         end_x = int(round(x1))
@@ -611,8 +637,8 @@ def draw_sparse_flow(
         start_x = int(round(x0))
         start_y = int(round(y0))
 
-        max_speed = 5.0  # m/s
-        norm = min(1.0, ground_speed / max_speed)
+        max_speed_cm_s = 500.0  # 5 m/s
+        norm = min(1.0, ground_speed_cm_s / max_speed_cm_s)
         b = int(70)
         g = int(150 - norm * 80)
         r = int(80 + norm * 100)
@@ -623,10 +649,62 @@ def draw_sparse_flow(
     return total_speed / max(count, 1)
 
 
+def draw_cell_labels_rotated_cw(
+    frame: np.ndarray,
+    labels: List[CellLabel],
+    orig_width: int,
+) -> None:
+    if not labels:
+        return
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.28
+    thickness = 1
+    frame_height, frame_width = frame.shape[:2]
+
+    for x, y, speed in labels:
+        text = f"{speed:5.0f}"
+        size, baseline = cv2.getTextSize(text, font, font_scale, thickness)
+        text_w, text_h = size
+        patch_height = text_w + baseline + 4
+        patch_width = text_h + 4
+        patch = np.zeros((patch_height, patch_width, 3), dtype=frame.dtype)
+        org = (2, patch_height - baseline - 2)
+        cv2.putText(patch, text, org, font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+        patch = cv2.rotate(patch, cv2.ROTATE_90_CLOCKWISE)
+        ph, pw = patch.shape[:2]
+
+        x_final = int(round(y))
+        y_final = int(round(orig_width - 1 - x))
+
+        x0 = x_final - pw // 2
+        y0 = y_final - ph // 2
+        x1 = x0 + pw
+        y1 = y0 + ph
+
+        if x1 <= 0 or y1 <= 0 or x0 >= frame_width or y0 >= frame_height:
+            continue
+
+        clip_x0 = max(0, x0)
+        clip_y0 = max(0, y0)
+        clip_x1 = min(frame_width, x1)
+        clip_y1 = min(frame_height, y1)
+
+        patch_x0 = clip_x0 - x0
+        patch_y0 = clip_y0 - y0
+        patch_x1 = patch_x0 + (clip_x1 - clip_x0)
+        patch_y1 = patch_y0 + (clip_y1 - clip_y0)
+
+        roi = frame[clip_y0:clip_y1, clip_x0:clip_x1]
+        patch_roi = patch[patch_y0:patch_y1, patch_x0:patch_x1]
+        mask = patch_roi[:, :, 0] > 0
+        if not np.any(mask):
+            continue
+        roi[mask] = patch_roi[mask]
+
 def annotate(frame: np.ndarray, sample: Optional[TelemetrySample], frame_index: int, avg_ground_speed: float) -> None:
     overlay = frame.copy()
     height, width = frame.shape[:2]
-    panel_height = 90
+    panel_height = 60
     cv2.rectangle(overlay, (0, 0), (width, panel_height), (0, 0, 0), thickness=cv2.FILLED)
     alpha = 0.4
     cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
@@ -634,26 +712,15 @@ def annotate(frame: np.ndarray, sample: Optional[TelemetrySample], frame_index: 
     font = cv2.FONT_HERSHEY_SIMPLEX
 
     def put(text: str, y: int, color=(255, 255, 255)):
-        cv2.putText(frame, text, (10, y), font, 0.6, color, 2, cv2.LINE_AA)
+        cv2.putText(frame, text, (10, y), font, 0.7, color, 2, cv2.LINE_AA)
 
-    put(f"Frame {frame_index}", 25)
+    speed_m_s = avg_ground_speed / 100.0
     if sample is None:
-        put("No telemetry sample", 55, (0, 200, 255))
-        return
-
-    put(
-        f"Status={sample.status} Alt={sample.altitude_m or float('nan'):.2f}m "
-        f"HAGL={sample.height_over_ground_m or float('nan'):.2f}m "
-        f"GroundSpeed~{avg_ground_speed:.2f} m/s",
-        55,
-    )
-    put(
-        f"Roll={sample.attitude.get('roll', float('nan')):.1f}° "
-        f"Pitch={sample.attitude.get('pitch', float('nan')):.1f}° "
-        f"Yaw={sample.attitude.get('yaw', float('nan')):.1f}° "
-        f"SampleAge={sample.sample_age or 0.0:.3f}s",
-        85,
-    )
+        put("HAGL: n/a", 28, (0, 200, 255))
+    else:
+        hagl = sample.height_over_ground_m if sample.height_over_ground_m is not None else float("nan")
+        put(f"HAGL: {hagl:.2f} m", 28)
+    put(f"Ground speed: {speed_m_s:.2f} m/s ({avg_ground_speed:.1f} cm/s)", 52)
 
 
 def has_cuda_available() -> bool:
@@ -1022,7 +1089,11 @@ def process_session(
 
         frame_time = start_time + frame_time_sec
         telemetry_sample = timeline.sample_at(frame_time)
-        height_m = telemetry_sample.height_over_ground_m or telemetry_sample.altitude_m or 1.0
+        height_m = telemetry_sample.height_over_ground_m
+        if height_m is None or height_m <= 0:
+            height_m = 1.0
+        pitch_deg = telemetry_sample.attitude.get("pitch", 0.0) if telemetry_sample.attitude else 0.0
+        ground_mask, border_row = compute_ground_mask(gray.shape[0], gray.shape[1], fov_v_deg, tilt_deg, pitch_deg)
         rotation_matrix = _attitude_to_rotation_matrix(telemetry_sample.attitude)
         rotation_delta: Optional[np.ndarray] = None
         if rotation_matrix is not None and prev_rotation_matrix is not None:
@@ -1032,11 +1103,12 @@ def process_session(
 
         frame_vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         avg_speed = 0.0
+        cell_labels: List[CellLabel] = []
         if flow_result.dense is not None:
             if rotation_delta is not None:
                 rotation_flow = rotation_predictor.predict_dense(rotation_delta)
                 flow_result.dense -= rotation_flow
-            avg_speed = draw_flow_grid(
+            avg_speed, cell_labels = draw_flow_grid(
                 frame_vis,
                 flow_result.dense,
                 grid=grid,
@@ -1045,6 +1117,8 @@ def process_session(
                 fov_v_deg=fov_v_deg,
                 tilt_deg=tilt_deg,
                 frame_rate=fps,
+                valid_mask=ground_mask,
+                border_row=border_row,
             )
         elif flow_result.sparse_prev is not None and flow_result.sparse_next is not None:
             if rotation_delta is not None and len(flow_result.sparse_prev) > 0:
@@ -1064,6 +1138,8 @@ def process_session(
             )
         frame_vis = cv2.convertScaleAbs(frame_vis, alpha=1.25, beta=15)
         frame_vis = cv2.rotate(frame_vis, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        if cell_labels:
+            draw_cell_labels_rotated_cw(frame_vis, cell_labels, gray.shape[1])
         annotate(frame_vis, telemetry_sample, processed_frames, avg_speed)
         writer.write(frame_vis)
         processed_frames += 1
@@ -1213,8 +1289,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--grid",
         type=int,
-        default=16,
-        help="Number of grid cells per axis for flow visualisation (default: 16).",
+        default=64,
+        help="Number of grid cells per axis for flow visualisation (default: 64).",
     )
     parser.add_argument(
         "--load-params",

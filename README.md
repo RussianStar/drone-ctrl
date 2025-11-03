@@ -62,7 +62,37 @@ how individual components are expected to expand.
    - Limit runs with `--variants baseline roi rot_rectified` or `--max-frames 600`.
    - Add `--no-video` for timing-only dry runs.
 
+4. **Run custom flow experiments**  
+   ```
+   python tools/run_flow_experiments.py \
+       --datasets datasets/run_20251020 other_runs/day_02 \
+       --experiments baseline roi rot_rectified \
+       --max-frames 600
+   ```
+   - Generates `flow_experiments_<timestamp>/` under each dataset (or within the provided `--output` hierarchy) with `summary_*.json` and per-experiment JSONL logs that capture body-frame `vx/vy` plus any estimator-specific metrics.
+   - Supply multiple folders to compare variants across recordings in one run; timings and statistics are aggregated into the optional `--results-csv`.
+   - Export the default experiment definitions with `--dump-default-config experiments.json`, edit the parameters, then reload with `--config experiments.json`.
+   - Every experiment prints its wall-clock runtime and mean time per frame so you can gauge throughput alongside the velocity quality.
+
 Each dataset contains `metadata.json`, `telemetry.jsonl`, and `video.mp4`. The benchmarking script replays telemetry and frames through the configured Farneback variants so you can compare velocity estimates, quality metrics, and runtime side by side.
+
+## Raspberry Pi Hardware Encoder Check
+
+Use the MSP telemetry logger to drive the Pi Zero 2 W hardware encoder and persist everything in a timestamped capture folder:
+
+```bash
+python drone/mission_control/examples/msp_telemetry_logger.py \
+    --port /dev/serial0 --baud 115200 \
+    --main-size 1920x1080 --lores-size 640x480 \
+    --fps 30 --main-bitrate 8000000 --lores-bitrate 2000000 \
+    --tag hangar-test
+```
+
+- Creates `YYYYMMDD_HHMMSS[_hangar-test]/` under `/home/serveradmin/captures` (override with `--output-root`).
+- Records `video_highres.h264` plus `video_lores.h264` when the Picamera2 build supports a second encoder; otherwise it falls back automatically to a single high-res stream.
+- Writes matching MSP snapshots to `telemetry.jsonl` and session metadata (camera configuration, handshake details) to `metadata.json`.
+- Use `--tag` to label repeated runs and `--disable-lores` if you want to skip the low-res encoder entirely.
+- Monitor `top` or `sudo vcgencmd pm` during runs to confirm the VideoCore hardware block handles the encode workload.
 
 ## Live Streaming Pipeline
 
@@ -131,6 +161,18 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 - Telemetry samples now include `height_over_ground_m`, populated from the MSP rangefinder when available (altitude fallback otherwise), so you can track AGL in logs and `telemetry.jsonl`.
 - MSP telemetry is polled in a 100 Hz background thread and cached; each frame reuses the freshest sample and reports the age (`sample_age`) so you can see the sensor offset.
 - JPEG remains the default uplink encoding; switch to `--encoding png` if you prefer lossless frames.
+
+### COLMAP Reconstruction Helper
+
+- Convert a captured session into a sparse 3D point cloud with:
+  ```bash
+  python tools/run_colmap_reconstruction.py captures/<session> \
+      --fps 2 --max-frames 600 --single-camera
+  ```
+  This extracts frames with ffmpeg, runs COLMAP's feature extraction, sequential matching, and mapping stages, then exports `sparse_model.ply`.
+- Supply camera intrinsics in `metadata.json` (`camera_matrix`) to keep COLMAP from re-estimating them; otherwise it falls back to automatic calibration.
+- The script prefers the `pycolmap` Python bindings (`pip install pycolmap`); when they are unavailable it falls back to the `colmap` CLI (override with `--colmap-bin` if needed). Pass `--cpu` to force a CPU-only run. Tweak matching with `--matcher {sequential,exhaustive}` (default: exhaustive) and feature density with `--sift-max-features` / `--sift-peak-threshold` if the scene is texture-poor.
+- Results live under `<session>/colmap_<timestamp>/` alongside the sparse model; extracted frames are deleted unless `--keep-frames` is set, and the COLMAP database is discarded automatically unless `--keep-db` is supplied.
 
 ### Deployment Notes
 

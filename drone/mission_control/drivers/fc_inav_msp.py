@@ -12,9 +12,11 @@ from __future__ import annotations
 import enum
 import logging
 import struct
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Iterable, List, Optional, Protocol, Sequence, Tuple
+from queue import Empty, Full, Queue
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
 
 
 LOGGER = logging.getLogger(__name__)
@@ -389,22 +391,7 @@ class MspClient:
         frame = self.request(MSP_RANGEFINDER)
         if frame is None:
             raise MspError("No response for MSP_RANGEFINDER")
-        payload = frame.payload
-        if len(payload) >= 3:
-            distance_cm, status = struct.unpack_from("<hB", payload)
-        elif len(payload) >= 2:
-            distance_cm = struct.unpack_from("<h", payload)[0]
-            status = 0
-        else:
-            raise MspError("MSP_RANGEFINDER payload too short")
-
-        if status != 0 and status != 1:
-            # statuses >1 often mean sensor not ready; treat as missing
-            return None
-
-        if distance_cm <= 0:
-            return None
-        return distance_cm / 100.0
+        return parse_rangefinder(frame.payload)
 
     def poll_async(self) -> Optional[MspFrame]:
         if self._async_frames:
@@ -460,16 +447,33 @@ def create_serial_client(port: str, baud: int, timeout: float = 0.05) -> MspClie
     transport = serial.Serial(port, baudrate=baud, timeout=timeout)
 
     class _SerialWrapper:
+        def __init__(self, serial_obj):
+            self._serial = serial_obj
+
         def write(self, payload: bytes) -> int:
-            return transport.write(payload)
+            return self._serial.write(payload)
 
         def read(self, size: int) -> bytes:
-            return transport.read(size)
+            return self._serial.read(size)
 
         def close(self) -> None:
-            transport.close()
+            self._serial.close()
 
-    return MspClient(transport=_SerialWrapper())
+        def reset_input_buffer(self) -> None:
+            try:
+                self._serial.reset_input_buffer()
+            except AttributeError:
+                pass
+
+        def reset_output_buffer(self) -> None:
+            try:
+                self._serial.reset_output_buffer()
+            except AttributeError:
+                pass
+
+    return MspClient(transport=_SerialWrapper(transport))
+
+
 @dataclass(frozen=True)
 class Attitude:
     roll_deg: float
@@ -497,6 +501,24 @@ class Altitude:
         return Altitude(altitude_m=altitude_cm / 100.0, vertical_speed_ms=vario_cms / 100.0)
 
 
+def parse_rangefinder(payload: bytes) -> Optional[float]:
+    if len(payload) >= 3:
+        distance_cm, status = struct.unpack_from("<hB", payload)
+    elif len(payload) >= 2:
+        distance_cm = struct.unpack_from("<h", payload)[0]
+        status = 0
+    else:
+        raise MspError("MSP_RANGEFINDER payload too short")
+
+    if status not in (0, 1):
+        # statuses >1 often mean sensor not ready; treat as missing
+        return None
+
+    if distance_cm <= 0:
+        return None
+    return distance_cm / 100.0
+
+
 @dataclass(frozen=True)
 class RawImu:
     accel: Tuple[int, int, int]
@@ -520,3 +542,393 @@ class RawImu:
     def gyro_dps(self, lsb_per_dps: float = 16.4) -> Tuple[float, float, float]:
         scale = 1.0 / lsb_per_dps if lsb_per_dps != 0 else 0.0
         return tuple(g * scale for g in self.gyro)
+
+
+@dataclass(frozen=True)
+class TelemetrySample:
+    """Normalized telemetry update produced by :class:`MspCommunicator`."""
+
+    name: str
+    command: int
+    timestamp: float
+    data: Any
+    raw_payload: bytes
+    version: int
+    flags: int
+
+
+@dataclass(frozen=True)
+class PolledProperty:
+    """Configuration for a telemetry property polled from the flight controller."""
+
+    name: str
+    command: int
+    parser: Callable[[MspFrame], Any]
+    rate_hz: Optional[float] = None
+
+
+STANDARD_POLLED_PROPERTIES: Dict[str, PolledProperty] = {
+    "attitude": PolledProperty(
+        "attitude",
+        MSP_ATTITUDE,
+        lambda frame: Attitude.from_payload(frame.payload),
+    ),
+    "altitude": PolledProperty(
+        "altitude",
+        MSP_ALTITUDE,
+        lambda frame: Altitude.from_payload(frame.payload),
+    ),
+    "raw_imu": PolledProperty(
+        "raw_imu",
+        MSP_RAW_IMU,
+        lambda frame: RawImu.from_payload(frame.payload),
+    ),
+    "rangefinder": PolledProperty(
+        "rangefinder",
+        MSP_RANGEFINDER,
+        lambda frame: parse_rangefinder(frame.payload),
+    ),
+}
+
+
+def property_with_rate(base: PolledProperty, rate_hz: Optional[float]) -> PolledProperty:
+    """Return a copy of ``base`` with an overridden polling rate."""
+
+    return PolledProperty(
+        name=base.name,
+        command=base.command,
+        parser=base.parser,
+        rate_hz=rate_hz,
+    )
+
+
+@dataclass
+class _ScheduledProperty:
+    config: PolledProperty
+    interval: float
+    next_due: float
+
+
+class MspCommunicator:
+    """Threaded helper that polls MSP properties and distributes telemetry."""
+
+    def __init__(
+        self,
+        *,
+        client: Optional[MspClient] = None,
+        port: str = "/dev/serial0",
+        baudrate: int = 115200,
+        default_rate_hz: float = 100.0,
+        properties: Optional[Sequence[PolledProperty]] = None,
+        control_channel_count: int = 4,
+        control_defaults: Optional[Sequence[int]] = None,
+        control_rate_hz: Optional[float] = None,
+        default_queue_size: int = 64,
+    ) -> None:
+        if default_rate_hz <= 0:
+            raise ValueError("default_rate_hz must be positive")
+
+        self._client = client or create_serial_client(port, baudrate)
+        self._owns_client = client is None
+        self._default_rate_hz = default_rate_hz
+        self._properties: Dict[str, PolledProperty] = {}
+        if properties:
+            for prop in properties:
+                self._properties[prop.name] = prop
+
+        self._default_queue_size = max(0, default_queue_size)
+        self._subscribers: List[Queue[TelemetrySample]] = []
+        self._subs_lock = threading.Lock()
+        self._latest: Dict[str, TelemetrySample] = {}
+        self._latest_lock = threading.Lock()
+
+        self._schedule: List[_ScheduledProperty] = []
+        self._schedule_lock = threading.Lock()
+
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+        if control_channel_count < 0:
+            raise ValueError("control_channel_count cannot be negative")
+        self._control_channel_count = control_channel_count
+        self._control_lock = threading.Lock()
+        if control_channel_count == 0:
+            self._control_channels: List[int] = []
+            self._control_enabled = False
+        else:
+            self._control_enabled = True
+            if control_defaults is not None:
+                defaults = list(control_defaults)
+                if len(defaults) != control_channel_count:
+                    raise ValueError("control_defaults length must match control_channel_count")
+            else:
+                defaults = [1500] * control_channel_count
+            self._control_channels = defaults
+
+        rate = control_rate_hz if control_rate_hz and control_rate_hz > 0 else default_rate_hz
+        self._control_interval = 1.0 / rate if rate > 0 else 0.0
+        self._next_control_time = 0.0
+
+    # ------------------------------------------------------------------ lifecycle
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def client(self) -> MspClient:
+        return self._client
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+
+        self._stop_event.clear()
+        now = time.monotonic()
+        with self._schedule_lock:
+            self._schedule = [self._make_schedule_entry(prop, now) for prop in self._properties.values()]
+
+        try:
+            self._prime_connection()
+        except Exception:
+            LOGGER.exception("Failed to prime MSP communicator")
+
+        self._next_control_time = now
+
+        thread = threading.Thread(target=self._run_loop, name="MspCommunicator", daemon=True)
+        thread.start()
+        self._thread = thread
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread:
+            thread.join()
+        self._thread = None
+
+    def close(self) -> None:
+        self.stop()
+        if self._owns_client:
+            try:
+                self._client.close()
+            except Exception:
+                LOGGER.debug("Failed to close MSP client cleanly", exc_info=True)
+
+    def __enter__(self) -> "MspCommunicator":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------ telemetry
+
+    def add_property(self, prop: PolledProperty) -> None:
+        self._properties[prop.name] = prop
+        if not self.is_running:
+            return
+
+        with self._schedule_lock:
+            for idx, entry in enumerate(self._schedule):
+                if entry.config.name == prop.name:
+                    self._schedule[idx] = self._make_schedule_entry(prop, time.monotonic())
+                    break
+            else:
+                self._schedule.append(self._make_schedule_entry(prop, time.monotonic()))
+
+    def remove_property(self, name: str) -> None:
+        self._properties.pop(name, None)
+        if not self.is_running:
+            return
+
+        with self._schedule_lock:
+            self._schedule = [entry for entry in self._schedule if entry.config.name != name]
+
+    def subscribe(self, *, maxsize: Optional[int] = None) -> Queue[TelemetrySample]:
+        queue_size = self._default_queue_size if maxsize is None else max(0, maxsize)
+        subscriber: Queue[TelemetrySample] = Queue(maxsize=queue_size)
+        with self._subs_lock:
+            self._subscribers.append(subscriber)
+        return subscriber
+
+    def unsubscribe(self, subscriber: Queue[TelemetrySample]) -> None:
+        with self._subs_lock:
+            try:
+                self._subscribers.remove(subscriber)
+            except ValueError:
+                pass
+
+    def latest_snapshot(self) -> Dict[str, TelemetrySample]:
+        with self._latest_lock:
+            return dict(self._latest)
+
+    def latest(self, name: str) -> Optional[TelemetrySample]:
+        with self._latest_lock:
+            return self._latest.get(name)
+
+    # ------------------------------------------------------------------- control
+
+    def update_control_channels(self, channels: Sequence[int]) -> None:
+        if not self._control_enabled:
+            raise RuntimeError("Control channel updates requested but control is disabled")
+        if len(channels) != self._control_channel_count:
+            raise ValueError(
+                f"Expected {self._control_channel_count} control channels, received {len(channels)}",
+            )
+        with self._control_lock:
+            self._control_channels = list(channels)
+
+    def set_control_value(self, index: int, value: int) -> None:
+        if not self._control_enabled:
+            raise RuntimeError("Control channel updates requested but control is disabled")
+        if not (0 <= index < self._control_channel_count):
+            raise IndexError(f"Control channel index {index} out of range")
+        with self._control_lock:
+            updated = list(self._control_channels)
+            updated[index] = value
+            self._control_channels = updated
+
+    # ----------------------------------------------------------------- internals
+
+    def _run_loop(self) -> None:
+        LOGGER.debug("MSP communicator loop started with %d properties", len(self._schedule))
+        try:
+            idle_sleep = 0.01
+            while not self._stop_event.is_set():
+                now = time.monotonic()
+                due: List[_ScheduledProperty] = []
+                with self._schedule_lock:
+                    for entry in self._schedule:
+                        if now >= entry.next_due:
+                            due.append(entry)
+
+                for entry in due:
+                    self._poll_property(entry.config)
+                    entry.next_due = time.monotonic() + entry.interval
+
+                self._send_control_if_due(now)
+
+                next_deadline = self._next_deadline()
+                if next_deadline is None:
+                    wait_time = idle_sleep
+                else:
+                    wait_time = max(0.0, next_deadline - time.monotonic())
+                    if wait_time < idle_sleep:
+                        wait_time = max(wait_time, 0.001)
+
+                self._stop_event.wait(wait_time)
+        except Exception:  # pragma: no cover - defensive against unexpected failures
+            LOGGER.exception("MSP communicator loop crashed")
+        finally:
+            self._stop_event.set()
+
+    def _prime_connection(self) -> None:
+        # Perform one blocking poll for each property to seed latest values before the loop runs.
+        seeded: List[str] = []
+        for prop in self._properties.values():
+            try:
+                self._poll_property(prop, publish=False)
+                seeded.append(prop.name)
+            except Exception:
+                LOGGER.debug("Initial MSP poll failed for %s", prop.name, exc_info=True)
+
+        if not seeded:
+            return
+
+        with self._schedule_lock:
+            current_time = time.monotonic()
+            for entry in self._schedule:
+                if entry.config.name in seeded:
+                    entry.next_due = current_time + entry.interval
+
+    def _poll_property(self, prop: PolledProperty, *, publish: bool = True) -> None:
+        try:
+            frame = self._client.request(prop.command)
+        except Exception as exc:
+            LOGGER.debug("MSP poll failed for %s: %s", prop.name, exc)
+            return
+
+        if frame is None:
+            return
+
+        try:
+            parsed = prop.parser(frame)
+        except Exception:
+            LOGGER.exception("Failed to parse MSP payload for property '%s'", prop.name)
+            return
+
+        sample = TelemetrySample(
+            name=prop.name,
+            command=frame.command,
+            timestamp=time.monotonic(),
+            data=parsed,
+            raw_payload=frame.payload,
+            version=frame.version,
+            flags=frame.flags,
+        )
+
+        with self._latest_lock:
+            self._latest[prop.name] = sample
+
+        if publish:
+            self._publish(sample)
+
+    def _publish(self, sample: TelemetrySample) -> None:
+        with self._subs_lock:
+            subscribers = list(self._subscribers)
+
+        for subscriber in subscribers:
+            try:
+                subscriber.put_nowait(sample)
+            except Full:
+                try:
+                    subscriber.get_nowait()
+                except Empty:
+                    pass
+                try:
+                    subscriber.put_nowait(sample)
+                except Full:
+                    LOGGER.debug(
+                        "Dropping telemetry sample '%s' for slow subscriber", sample.name
+                    )
+
+    def _send_control_if_due(self, now: float) -> None:
+        if not self._control_enabled or self._control_interval <= 0:
+            return
+        if now < self._next_control_time:
+            return
+        with self._control_lock:
+            channels = list(self._control_channels)
+        if not channels:
+            self._next_control_time = now + self._control_interval
+            return
+
+        try:
+            self._client.send_raw_rc(channels)
+        except Exception:
+            LOGGER.exception("Failed to send MSP control channels")
+
+        self._next_control_time = now + self._control_interval
+
+    def _make_schedule_entry(self, prop: PolledProperty, now: float) -> _ScheduledProperty:
+        interval = self._interval_for(prop)
+        return _ScheduledProperty(config=prop, interval=interval, next_due=now)
+
+    def _interval_for(self, prop: PolledProperty) -> float:
+        rate_candidates = [self._default_rate_hz]
+        if prop.rate_hz is not None and prop.rate_hz > 0:
+            rate_candidates.append(prop.rate_hz)
+        target_rate = max(rate_candidates)
+        if target_rate <= 0:
+            raise ValueError("Calculated polling rate must be positive")
+        return 1.0 / target_rate
+
+    def _next_deadline(self) -> Optional[float]:
+        deadlines: List[float] = []
+        with self._schedule_lock:
+            deadlines.extend(entry.next_due for entry in self._schedule)
+        if self._control_enabled and self._control_interval > 0:
+            deadlines.append(self._next_control_time)
+        if not deadlines:
+            return None
+        return min(deadlines)
