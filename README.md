@@ -185,6 +185,27 @@ Both scripts rely only on Python's standard library plus `opencv-python`, which 
 - Ensure `rpicam-vid` (libcamera-apps) and `ffmpeg` are installed; they provide the default capture path on Raspberry Pi systems.
 - When using a CSI camera, run `libcamera-hello --list-cameras` to verify detection; keep the default `--camera rpicam` unless you explicitly need a V4L2 device index.
 
+## Docker Compose Orchestration
+
+Use `docker-compose.yml` to spin up the full stack locally: storage (MinIO), the ground-station receiver, the GPU-backed detector stub, and the transmitter streamer. The stack is designed so you can swap in real camera hardware and detector models later without changing the topology.
+
+**Services**
+
+- `storage`: MinIO object storage with the console on port 9001. Buckets for captures, ground-station runs, and models are created automatically by `storage-init`.
+- `receiver`: Listens for UDP frames/telemetry on port 8765 and writes them under `/data/ground_runs` (mounted as a named volume).
+- `inference`: FastAPI server exposing the detector stub on port 8000. GPU scheduling flags are pre-configured for NVIDIA runtimes and the `/models` directory is mounted for future weights.
+- `transmitter`: Streams frames to the receiver using UDP with a default 640x480 JPEG pipeline. A named volume holds `/home/serveradmin/captures`; uncomment the device mapping if you want to pass a host camera into the container.
+
+**Quick start**
+
+```bash
+docker compose up --build
+```
+
+- Override `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD` in a `.env` file if you want to change the storage credentials.
+- View the MinIO console at http://localhost:9001 and the detector health endpoint at http://localhost:8000/healthz.
+- To run the transmitter against a real camera, uncomment the `/dev/video0` device mapping in `docker-compose.yml` and adjust the transmitter CLI arguments as needed.
+
 ### Ansible Automation
 
 - Use `ansible/deploy.yml` to provision the Pi, clone/update the repo, install `uv`, ensure the capture directory exists, and run the entrypoint script. Override variables as needed, for example:
