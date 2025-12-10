@@ -1,0 +1,114 @@
+version: "3.9"
+
+services:
+  storage:
+    image: minio/minio:RELEASE.2024-04-18T19-09-19Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-supersecret}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  storage-init:
+    image: minio/mc:RELEASE.2024-04-18T18-44-28Z
+    depends_on:
+      storage:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: >-
+      mc alias set local http://storage:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" &&
+      mc mb --ignore-existing local/captures &&
+      mc mb --ignore-existing local/ground-runs &&
+      mc mb --ignore-existing local/models &&
+      mc anonymous set download local/models
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-supersecret}
+    restart: "no"
+
+  receiver:
+    build:
+      context: .
+      dockerfile: docker/receiver.Dockerfile
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    volumes:
+      - ground-runs:/data/ground_runs
+    environment:
+      MINIO_ENDPOINT: storage:9000
+      MINIO_BUCKET: ground-runs
+    ports:
+      - "8765:8765"
+    command: [
+      "python",
+      "receiver/receive.py",
+      "--listen-host", "0.0.0.0",
+      "--listen-port", "8765",
+      "--output-dir", "/data/ground_runs",
+      "--protocol", "udp"
+    ]
+
+  inference:
+    build:
+      context: .
+      dockerfile: docker/inference.Dockerfile
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: ["gpu"]
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      MODEL_DIR: /models
+    volumes:
+      - models:/models
+    ports:
+      - "8000:8000"
+
+  transmitter:
+    build:
+      context: .
+      dockerfile: docker/transmitter.Dockerfile
+    depends_on:
+      receiver:
+        condition: service_started
+    environment:
+      CAPTURE_DIR: /home/serveradmin/captures
+    volumes:
+      - captures:/home/serveradmin/captures
+    command: [
+      "python",
+      "transmitter/transmit.py",
+      "--target-host", "receiver",
+      "--target-port", "8765",
+      "--protocol", "udp",
+      "--width", "640",
+      "--height", "480",
+      "--fps", "30",
+      "--encoding", "jpeg",
+      "--jpeg-quality", "85"
+    ]
+    # Uncomment if you want to wire a real camera into the container
+    # devices:
+    #   - "/dev/video0:/dev/video0"
+    # privileged: true
+
+volumes:
+  captures:
+  ground-runs:
+  models:
+  minio-data:
